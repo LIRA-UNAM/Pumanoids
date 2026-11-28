@@ -1,8 +1,6 @@
 # Booster RoboCup Demo
 
-For simulation, the [PumaSim bridge guide](src/pumasim_booster_bridge/README.md)
-explains how to start the simulator and the Booster adapter in separate
-processes, inspect localization, and launch the demo for one or more robots.
+For simulation with PumaSim, see [SIMULATION.md](SIMULATION.md) for [one-step installation](SIMULATION.md#1-install-once), [two-terminal startup (PumaSim + Pumanoids)](SIMULATION.md#2-terminal-1-pumasim), [scenarios and verification](SIMULATION.md#4-choose-scenario-and-verify), and [Rerun](SIMULATION.md#5-use-rerun).
 
 ## NOTICE
 This branch supports T1 and K1. The branch supporting T2 is [support_T2](https://github.com/BoosterRobotics/robocup_demo/tree/sandbox/support_T2).
@@ -69,15 +67,9 @@ vision.yaml for jetpack 6.2 machine
 ./scripts/build.sh
 ```
 
-### Build for Simulation (PumaSim, ONNX + optional Rerun SDK)
+### Build for Simulation (PumaSim, ONNX + Rerun SDK)
 
-Follow the [simulation guide](SIMULATION.md) for native dependencies, the
-ROS-compatible uv workflow, switching build profiles and installing Rerun.
-
-```bash
-# Optional: install Rerun C++ SDK once (e.g. ~/.local/rerun_sdk or /opt/rerun_sdk)
-./scripts/build.sh --sim
-```
+Run `./scripts/install_sim.sh` and follow the [simulation guide](SIMULATION.md#1-install-once) to set up ONNX Runtime C++, Rerun (`0.20.3`), PumaSim (`uv`), and `./scripts/build.sh --sim`. If switching from a physical robot build, manually clean `build/`, `install/`, and `log/` first.
 
 ## Run
 
@@ -86,23 +78,6 @@ ROS-compatible uv workflow, switching build profiles and installing Rerun.
 ./scripts/start.sh
 ```
 
-### Run in Simulation (with PumaSim running in another terminal)
+### Run in Simulation
 
-The [simulation guide](SIMULATION.md#start-the-simulator-and-the-demo) pairs
-each PumaSim scenario with the matching demo command, including one T1, one
-K1, and same-model 1v1 and 5v5. It also covers GameController, localization,
-component isolation and recording with Rerun.
-
-```bash
-# Default: internal particle-filter/line localization in brain (use_mujoco_localization:=false)
-./scripts/start.sh --sim role:=striker pos:=left number_of_players:=1 gc_ip:=127.0.0.1
-
-# Or use MuJoCo ground-truth localization directly (/<robot>/ground_truth/localization):
-./scripts/start.sh --sim role:=striker pos:=left number_of_players:=1 gc_ip:=127.0.0.1 use_mujoco_localization:=true
-
-# Multi-robot match (1 shared GC + 1 bridge + match_supervisor + N isolated vision/brain con UDP SO_REUSEPORT):
-./scripts/start.sh --sim robots:=blue_1:70:1:goal_keeper:left,blue_2:70:2:striker:right,red_1:71:1:goal_keeper:left,red_2:71:2:striker:right use_mujoco_localization:=true
-
-# Stop simulation nodes without touching PumaSim:
-./scripts/stop.sh --sim
-```
+Follow [SIMULATION.md](SIMULATION.md#2-terminal-1-pumasim) to start PumaSim in Terminal 1 and `./scripts/start.sh --sim` (stopping with `./scripts/stop.sh --sim`) in Terminal 2, match scenarios, configure localization or GameController, and record or stream with [Rerun](SIMULATION.md#5-use-rerun). For bridge topic/RPC mappings and benchmarks, see [src/pumasim_booster_bridge/README.md](src/pumasim_booster_bridge/README.md).

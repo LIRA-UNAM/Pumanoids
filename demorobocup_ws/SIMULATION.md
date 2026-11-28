@@ -1,271 +1,331 @@
-# Run the RoboCup demo with PumaSim
+# Run the RoboCup Demo with PumaSim
 
-PumaSim runs physics, walking and cameras. This workspace runs the same
-RoboCup demo packages used for the robot, with simulation inputs supplied by
-`pumasim_booster_bridge`. The adapter translates regular ROS 2 topics into
-the demo's Booster interfaces and routes walking and head commands back to the
-right simulated robot. Run the two repositories in separate terminals.
+PumaSim simulates physics, walking policies, and calibrated robot cameras,
+publishing generic ROS 2 topics. This workspace runs the Booster RoboCup demo
+nodes alongside `pumasim_booster_bridge` in a second terminal.
 
-## Requirements and use of uv
+For ROS 2 nodes, generated messages, and C++ dependencies (including ONNX
+Runtime C++ and Rerun C++ SDK `0.20.3`), the simulation setup uses `rosdep`
+and `colcon`. For PumaSim and Python tools (including the Rerun Viewer), use
+`uv` with the system Python interpreter matching your ROS 2 distribution:
+Python **3.12** on ROS 2 **Jazzy** (Ubuntu 24.04 / WSL) or Python **3.10** on
+ROS 2 **Humble** (Ubuntu 22.04).
 
-| Environment | ROS underlay and system Python | Demo backend |
-| --- | --- | --- |
-| Ubuntu 24.04 or WSL development | ROS 2 Jazzy, Python 3.12 | ONNX Runtime C++ for simulation |
-| Ubuntu 22.04 development | ROS 2 Humble, Python 3.10 | ONNX Runtime C++ for simulation |
-| Physical Booster robot | Its deployed ROS 2 Humble environment and matching system Python | Existing Jetson/CUDA/TensorRT and Booster SDK setup |
+---
 
-Use the same ROS distribution and `ROS_DOMAIN_ID` in both simulation
-terminals. `rclpy`, generated message bindings and ROS 2 launch come from the
-ROS installation and the colcon overlay. Their Python ABI must match the
-system interpreter. For **Python tests and helpers** in this workspace, use
-`uv run --no-project --python /usr/bin/python3` with any required
-`--with` dependencies. The bridge's runtime YAML dependency is
-`python3-yaml` through rosdep. The pytest examples add PyYAML and pytest to
-the temporary uv test environment.
+## 1. Install once
 
-Use `rosdep` and `colcon` for ROS packages, native dependencies and
-generated messages. Vision links **ONNX Runtime C++**, so installing the
-Python `onnxruntime` or `opencv-python` wheels does not supply the native
-dependencies it builds against. The optional vision model-conversion tools
-have their own requirements and are outside the demo runtime. PumaSim has a
-separate lockfile for its Python application. Sync it from the PumaSim
-checkout with uv and the same system interpreter used by ROS.
-
-## Build the demo
-
-From `demorobocup_ws`:
+From `demorobocup_ws`, run the unified installer. It verifies ROS 2 and its
+matching system Python, installs build tools, ROS dependencies, BehaviorTree.CPP,
+public Booster SDK headers, ONNX Runtime C++ (`1.23.2`), and Rerun (`0.20.3`
+C++ SDK and `uv` Viewer), checks both ONNX vision models, syncs PumaSim via
+`uv sync --locked`, builds the workspace with `./scripts/build.sh --sim`, and
+verifies that the overlay loads cleanly:
 
 ```bash
-source /opt/ros/jazzy/setup.bash
-rosdep install --from-paths src --ignore-src -r -y
-sudo apt install build-essential cmake libopencv-dev libpcl-dev libeigen3-dev libyaml-cpp-dev libceres-dev
+cd demorobocup_ws
+./scripts/install_sim.sh
 ```
 
-Install the native dependencies needed by the selected profile:
-
-- **Simulation vision.** Install the ONNX Runtime C++ archive for your
-  architecture with headers and shared libraries. The tested build used
-  [ONNX Runtime 1.23.2](https://github.com/microsoft/onnxruntime/releases)
-  on Linux x86-64. Set `ONNXRUNTIME_ROOT` to the unpacked directory
-  containing `include/` and `lib/`, or install it at `/opt/onnxruntime`.
-  The demo loads detection `sim_data_det_0126.onnx` and segmentation
-  `sim_data_seg_0126.onnx` from the vision package.
-- **Brain.** Install BehaviorTree.CPP as a ROS package or make its CMake
-  package visible via the sourced overlay. Install the public Booster SDK
-  headers or set `BOOSTER_SDK_INCLUDE_DIR` to the directory containing
-  `booster/robot/b1/b1_api_const.hpp`. The simulation profile uses these
-  public API declarations and disables the private SDK.
-- **Optional Rerun.** Install the C++ SDK before compiling if you want
-  `brain` to write recordings or stream to the Viewer. See below.
+If your `PumaSim` checkout (branch `full_ros2topic`) is not in the parent
+directory (`../../PumaSim`), pass its path explicitly:
 
 ```bash
-# Set these if your dependencies are in custom paths.
-export ONNXRUNTIME_ROOT=/opt/onnxruntime
-# export BOOSTER_SDK_INCLUDE_DIR=/path/to/booster_robotics_sdk/include
-./scripts/build.sh --sim
-source install/setup.bash
+./scripts/install_sim.sh --pumasim-dir /path/to/PumaSim
 ```
 
-On constrained hosts, pass `--parallel-workers 2` to the build script.
-To switch between `--sim` and the robot profile, start in a fresh shell, source
-the appropriate ROS underlay and clean the generated `build/`,
-`install/` and `log/` directories of **this workspace** before building.
-CMake caches the vision backend and SDK selection. On the robot, use the
-existing `./scripts/build.sh`, `./scripts/start.sh` and `./scripts/stop.sh`
-without the simulation flag.
-
-## Start the simulator and the demo
-
-### Terminal 1 · PumaSim
-
-From the PumaSim checkout:
+To diagnose what is installed vs. missing without modifying files, run:
 
 ```bash
+./scripts/install_sim.sh --check --pumasim-dir /path/to/PumaSim
+```
+
+Useful installer options: `--ros-distro <jazzy|humble>`, `--python <path>`,
+`--no-build`, `--skip-rerun`, `--skip-pumasim`, and `--parallel-workers <N>`.
+
+> **Note (shell environment & physical robot profile):** `source` and `export`
+> inside `install_sim.sh` do not persist in the terminal that invoked it—source
+> ROS and the overlay in each new terminal (Sections 2–3).
+>
+> If `demorobocup_ws` was previously built for the **physical robot** (without
+> `--sim`), start in a fresh shell and manually clean cached build artifacts
+> before switching profiles:
+>
+> ```bash
+> cd demorobocup_ws
+> rm -rf build install log
+> ```
+>
+> `install_sim.sh` never deletes `build/`, `install/`, or `log/` automatically,
+> and the physical robot scripts (`./scripts/build.sh`, `./scripts/start.sh`,
+> `./scripts/stop.sh` without `--sim`) remain unchanged.
+
+---
+
+## 2. Terminal 1, PumaSim
+
+In the `PumaSim` repository (`full_ros2topic`), source ROS 2, set a shared
+`ROS_DOMAIN_ID`, configure the DDS profile for same-host FastDDS shared memory,
+and launch a scenario.
+
+**With Viser (browser viewer):**
+
+```bash
+cd /path/to/PumaSim
 source /opt/ros/jazzy/setup.bash
 export ROS_DOMAIN_ID=121
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 export FASTRTPS_DEFAULT_PROFILES_FILE="$PWD/ros2_ws/config/fastdds_local_shm.xml"
 export FASTDDS_DEFAULT_PROFILES_FILE="$FASTRTPS_DEFAULT_PROFILES_FILE"
-uv sync --locked --python /usr/bin/python3
-uv run --locked --no-sync pumanoids-sim run --config t1_vs_t1_1v1 --headless --ros2
+
+uv run --locked --no-sync pumanoids-sim run --config single_t1 --visualizer viser --ros2
 ```
 
-Replace the scenario using the examples below. Change `--headless` to
-`--visualizer viser` for the browser viewer. Omit both for MuJoCo's viewer.
-Add `--camera-preview blue_1` or `--camera-preview red_1` if you want to inspect
-one robot's RGB locally. On a supported headless host, use `MUJOCO_GL=egl`
-and `PYOPENGL_PLATFORM=egl`. The scene publishes its cameras in all three
-viewer modes. See the [PumaSim scenario guide](https://github.com/LIRA-UNAM/PumaSim/blob/full_ros2topic/docs/pumanoids-demo.md).
-
-Every bundled scenario spawns the robots outside a touchline in their own
-half, facing inward. The default roster matches those spawn positions. For a
-single robot the supplied command uses `pos:=left`.
-
-### Terminal 2 · Pumanoids
-
-From `demorobocup_ws`, source the same ROS distribution and workspace
-overlay. If using a custom DDS profile, export the same RMW and profile
-settings in both terminals before launch. The optional PumaSim local SHM
-profile is intended for processes on the same host.
+**Headless (recommended on servers or constrained hosts; cameras remain active):**
 
 ```bash
+cd /path/to/PumaSim
+source /opt/ros/jazzy/setup.bash
+export ROS_DOMAIN_ID=121
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export FASTRTPS_DEFAULT_PROFILES_FILE="$PWD/ros2_ws/config/fastdds_local_shm.xml"
+export FASTDDS_DEFAULT_PROFILES_FILE="$FASTRTPS_DEFAULT_PROFILES_FILE"
+
+uv run --locked --no-sync pumanoids-sim run --config single_t1 --headless --ros2
+```
+
+Omit both `--visualizer viser` and `--headless` to open the native MuJoCo
+desktop window. On supported GPU/EGL hosts running `--headless`, you can also
+prefix `MUJOCO_GL=egl PYOPENGL_PLATFORM=egl`. With Viser or native MuJoCo, add
+`--camera-preview blue_1` (or `red_1` in two-team scenes) to preview RGB
+locally. On ROS 2 Humble, replace `/opt/ros/jazzy/setup.bash` with
+`/opt/ros/humble/setup.bash`.
+
+---
+
+## 3. Terminal 2, Pumanoids
+
+In a second terminal inside `demorobocup_ws`, source the **same** ROS 2
+distribution, source the workspace overlay, export the **same** `ROS_DOMAIN_ID`,
+and export the **same** DDS profile before starting the demo:
+
+```bash
+cd /path/to/Pumanoids/demorobocup_ws
 source /opt/ros/jazzy/setup.bash
 source install/setup.bash
 export ROS_DOMAIN_ID=121
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-# Adjust the path if your checkouts are in different directories.
-export FASTRTPS_DEFAULT_PROFILES_FILE="$(cd ../.. && pwd)/PumaSim/ros2_ws/config/fastdds_local_shm.xml"
+export FASTRTPS_DEFAULT_PROFILES_FILE="/path/to/PumaSim/ros2_ws/config/fastdds_local_shm.xml"
 export FASTDDS_DEFAULT_PROFILES_FILE="$FASTRTPS_DEFAULT_PROFILES_FILE"
 ```
 
-**One T1** with PumaSim `single_t1`:
+Start the matching Pumanoids configuration from Section 4, for example `single_t1`:
 
 ```bash
 ./scripts/start.sh --sim robot_name:=blue_1 robot_type:=t1 \
   team_id:=70 player_id:=1 role:=striker pos:=left number_of_players:=1
 ```
 
-**One K1** with PumaSim `single_k1`:
+> `./scripts/start.sh --sim` also auto-discovers `../../PumaSim/ros2_ws/config/fastdds_local_shm.xml`
+> when `FASTRTPS_DEFAULT_PROFILES_FILE` is unset, but exporting it explicitly in
+> both terminals guarantees both processes use the exact same DDS transport
+> even when repositories are in separate directories or when running `ros2 topic`
+> checks manually.
+
+---
+
+## 4. Choose scenario and verify
+
+### Scenario pairing table
+
+Run the PumaSim `--config <scenario>` command in **Terminal 1** and the paired
+Pumanoids `./scripts/start.sh --sim ...` command in **Terminal 2**:
+
+| Scenario | PumaSim `--config` (Terminal 1) | Pumanoids command (Terminal 2) |
+| --- | --- | --- |
+| **T1 solo** | `single_t1` | `./scripts/start.sh --sim robot_name:=blue_1 robot_type:=t1 team_id:=70 player_id:=1 role:=striker pos:=left number_of_players:=1` |
+| **K1 solo** | `single_k1` | `./scripts/start.sh --sim robot_name:=blue_1 robot_type:=k1 team_id:=70 player_id:=1 role:=striker pos:=left number_of_players:=1` |
+| **T1 1v1** | `t1_vs_t1_1v1` | `./scripts/start.sh --sim 'robots:=blue_1:70:1:striker:left,red_1:71:1:striker:left' robot_type:=t1 use_mujoco_localization:=true` |
+| **K1 1v1** | `k1_vs_k1_1v1` | `./scripts/start.sh --sim 'robots:=blue_1:70:1:striker:left,red_1:71:1:striker:left' robot_type:=k1 use_mujoco_localization:=true` |
+| **T1 5v5** | `t1_vs_t1` or `match_5v5` | `./scripts/start.sh --sim 'robots:=blue_1,blue_2,blue_3,blue_4,blue_5,red_1,red_2,red_3,red_4,red_5' robot_type:=t1 use_mujoco_localization:=true` |
+| **K1 5v5** | `k1_vs_k1` | `./scripts/start.sh --sim 'robots:=blue_1,blue_2,blue_3,blue_4,blue_5,red_1,red_2,red_3,red_4,red_5' robot_type:=k1 use_mujoco_localization:=true` |
+
+CSV fields in `robots:=...` use `name:team_id:player_id:role:pos:robot_type`.
+For bare names (`blue_1..5,red_1..5`), `blue_*` defaults to team `70` and
+`red_*` to team `71`, player `1` defaults to `goal_keeper`, players `2..5`
+default to `striker`, and `pos` alternates between `left` and `right`. You can
+also pass a saved YAML roster with `./scripts/start.sh --sim roster:=/abs/path/to/roster.yaml`.
+
+### Localization: `SelfLocate` vs. MuJoCo pose
+
+- **`use_mujoco_localization:=false` (`SelfLocate`, default in single-robot):**
+  `brain` runs its internal `SelfLocate` using vision detections and relative
+  `odometer_state`. Use this mode to test the full perception + localization
+  pipeline that runs on the physical robot.
+- **`use_mujoco_localization:=true` (MuJoCo ground-truth pose):**
+  `pumasim_booster_bridge` reads `/<robot>/ground_truth/localization` (preferring
+  PumaSim's team-frame `/<robot>/ground_truth/team_odom` when available, so
+  attack is always toward `+X`) and feeds exact XY and heading into `brain` as
+  an `Odometer` message. Use this when testing strategy, multi-robot play, or
+  comparing `SelfLocate` against ground truth.
+
+### GameController (`INITIAL` -> `READY` -> `PLAY`)
+
+`game_controller_node` listens for RoboCup GameController UDP packets on port
+`3838` (configurable via `gc_port:=...`) and publishes `/robocup/game_controller`.
+Each `brain` node sends return status packets (`RGrt` v4) to `gc_ip` on UDP
+port `3939` and team messages on UDP port `10000 + team_id`.
+All bundled PumaSim scenes spawn robots outside the touchlines in their own
+half, facing the field:
+
+1. **`INITIAL`**: Robots stand at their sideline spawn positions; walking is
+   disabled (in match mode, `match_supervisor` places robots at kickoff/sideline
+   poses).
+2. **`READY`**: Robots walk onto the field toward their configured kickoff
+   positions before `SET`.
+3. **`SET`**: Robots should be stationary in legal positions.
+4. **`PLAY`**: Autonomous gameplay is enabled (`brain` executes approach,
+   ball-chasing, and match behavior).
+
+Ensure your external GameController sends team IDs matching your roster (`70`
+and `71` by default). Pass `--no-gc` if another process on the ROS domain is
+already publishing `/robocup/game_controller`. In `1v1` (`NumberOfPlayers: 1`),
+`brain`'s default `strategy.cooperation.enable_role_switch: true` elects the
+single player as `goal_keeper` after `INITIAL`; `2v2`+ rosters assign player
+`1` to `goal_keeper` and players `2+` to `striker`.
+
+#### Download and connect the official HSL GameController app
+
+`game_controller_node` supports protocol **v20 (`RGme`)**, compatible with the
+[RoboCup HSL GameController](https://github.com/RoboCup-HumanoidSoccerLeague/GameController/releases):
 
 ```bash
-./scripts/start.sh --sim robot_name:=blue_1 robot_type:=k1 \
-  team_id:=70 player_id:=1 role:=striker pos:=left number_of_players:=1
+mkdir -p ~/GameController && cd ~/GameController
+curl -fsSL -o gc.tar.bz2 \
+  https://github.com/RoboCup-HumanoidSoccerLeague/GameController/releases/download/v7.1.0-rc.1/GameController-7.1.0-rc.1-x86_64-unknown-linux-gnu.tar.bz2
+tar -xjf gc.tar.bz2 && rm -f gc.tar.bz2
 ```
 
-**T1 vs T1 or K1 vs K1 (1v1).** Run `t1_vs_t1_1v1` or `k1_vs_k1_1v1`
-in PumaSim. Run the matching command below in Pumanoids.
+*(Optional)* Run `./install` inside the extracted folder to add `GameController`
+to `~/.local/bin` and your desktop menu, or launch `bin/GameController` directly.
+
+By default, the bundled `large_advanced` competition defines team `16` (`Pumas`,
+blue/red) and team `70` (`B-Team`, red/blue), not team `71`. You can either:
+
+- **Option A — Use existing IDs `16` vs `70`** (`blue_*` as team `16`, `red_*`
+  as team `70` in your Pumanoids `robots:=...` roster), and run:
+
+  ```bash
+  ~/GameController/GameController-7.1.0-rc.1-x86_64-unknown-linux-gnu/bin/GameController \
+    -c large_advanced --home-team 16 --away-team 70 -i lo -b
+  ```
+
+- **Option B — Create a custom config for the default `70` vs `71` roster**
+  (keeping team `0` and at least two `fieldPlayerColors` / `goalkeeperColors`
+  per team so colors do not conflict):
+
+  ```bash
+  cp -r ~/GameController/GameController-7.1.0-rc.1-x86_64-unknown-linux-gnu/share/GameController/config \
+    ~/GameController/config_70_71
+  ```
+
+  In `~/GameController/config_70_71/teams.yaml`, set team `70`'s
+  `fieldPlayerColors` to `[blue, white]` / `goalkeeperColors` to `[yellow, purple]`,
+  add team `71` with `[red, black]` / `[green, orange]`, and add `- 71` to
+  `~/GameController/config_70_71/large_advanced/teams.yaml`. Then launch:
+
+  ```bash
+  ~/GameController/GameController-7.1.0-rc.1-x86_64-unknown-linux-gnu/bin/GameController \
+    --config-dir ~/GameController/config_70_71 -c large_advanced \
+    --home-team 70 --away-team 71 -i lo -b
+  ```
+
+  *(On WSLg, if needed force software OpenGL with `LIBGL_ALWAYS_SOFTWARE=1`; for
+  two separate machines, replace `-i lo` with your LAN interface such as `-i eth0`
+  and pass `gc_ip:=<GC_HOST_IP>` to `./scripts/start.sh --sim`.)*
+
+Click **Start** in the GameController launcher. Once PumaSim and Pumanoids are
+running, verify that connected players switch from red `×` to green `✓` and the
+`Messages` counter decrements, then step through **Ready** -> **Set** ->
+**Playing**.
+
+### Inspect topics (RGB, localization, detections, commands)
+
+From a sourced Terminal 2 (same `ROS_DOMAIN_ID` and DDS profile):
 
 ```bash
-./scripts/start.sh --sim 'robots:=blue_1:70:1:striker:left,red_1:71:1:striker:left' \
-  robot_type:=t1 use_mujoco_localization:=true
+# 1. Camera RGB (PumaSim raw topic and reliable Booster relay)
+ros2 topic hz /blue_1/camera/image_raw
+ros2 topic info /boostercamera/head/rgb --verbose          # single-robot mode
+# Multi-robot namespaced topic: /blue_1/booster/boostercamera/head/rgb
 
-./scripts/start.sh --sim 'robots:=blue_1:70:1:striker:left,red_1:71:1:striker:left' \
-  robot_type:=k1 use_mujoco_localization:=true
+# 2. Localization and ground truth
+ros2 topic echo /blue_1/ground_truth/localization --once  # bridge ground-truth pose
+ros2 topic echo /odometer_state --once                    # single-robot demo odometry
+# Multi-robot namespaced topic: /blue_1/booster/odometer_state
+
+# 3. Vision detections (from ONNX vision_node)
+ros2 topic echo /booster_vision/detection --once          # single-robot mode
+# Multi-robot namespaced topic: /blue_1/booster/booster_vision/detection
+
+# 4. Walking velocity commands sent back to PumaSim
+ros2 topic echo /blue_1/cmd_vel --once
 ```
 
-**Same-model 5v5** with PumaSim `t1_vs_t1` or `match_5v5`:
+You can also isolate single-robot components with `--no-vision`, `--no-brain`,
+`--no-gc`, or `--no-bridge`, and inspect logs written by `start.sh --sim`
+(`booster_bridge.log`, `vision.log`, `brain.log`, `game_controller.log`, or
+`match.log`).
+
+### Stop both processes
+
+1. In **Terminal 2** (`demorobocup_ws`), stop all background Pumanoids simulation
+   nodes cleanly:
+
+   ```bash
+   ./scripts/stop.sh --sim
+   ```
+
+   (If you launched a foreground `ros2 launch ...` command instead of
+   `start.sh --sim`, stop it with `Ctrl+C`.)
+2. In **Terminal 1** (`PumaSim`), press `Ctrl+C` to stop the simulator.
+
+---
+
+## 5. Use Rerun
+
+### Check that Rerun is enabled
+
+Confirm both the compiled C++ SDK (`0.20.3`) in `brain` and the `uv` Viewer CLI:
 
 ```bash
-roster=blue_1,blue_2,blue_3,blue_4,blue_5,red_1,red_2,red_3,red_4,red_5
-./scripts/start.sh --sim "robots:=$roster" robot_type:=t1 use_mujoco_localization:=true
-```
-
-For `k1_vs_k1`, set `robot_type:=k1` in that command. You can start a subset
-of demo players by passing only their names. All robots in the PumaSim
-scenario are still simulated. For a roster you will reuse, save the teams,
-IDs and model selections as YAML, then run `./scripts/start.sh --sim
-roster:=/absolute/path/to/roster.yaml`. Here is the K1 1v1 roster:
-
-```yaml
-robots:
-  - {name: blue_1, team_id: 70, player_id: 1, role: striker, pos: left, robot_type: k1}
-  - {name: red_1, team_id: 71, player_id: 1, role: striker, pos: left, robot_type: k1}
-```
-
-The CSV fields are `name:team_id:player_id:role:pos:robot_type`. Bare names
-use team 70 for blue and 71 for red. Player 1 defaults to goalkeeper,
-remaining players to striker, and `pos` alternates by player ID.
-
-### Choose localization, game state and components
-
-- **Run the real demo's localizer.** Use `use_mujoco_localization:=false`
-  (the default). `brain` uses its internal `SelfLocate`, camera detections and
-  relative `odometer_state`. This is how to exercise the localization path
-  that will run on the robot.
-- **Use exact pose to exercise strategy or compare against SelfLocate.**
-  Use `use_mujoco_localization:=true`. The bridge uses MuJoCo's team-frame
-  ground truth when available and feeds `/<robot>/ground_truth/localization`
-  to `brain` as an `Odometer` containing XY and heading. The team-frame pose
-  always expresses the attack toward +X. PumaSim's
-  `/<robot>/ground_truth/odom` remains the fixed-world reference.
-- **GameController.** The demo's ROS GameController node receives UDP
-  match packets (default port `3838`) and publishes
-  `/robocup/game_controller`. Run or connect the GameController with the
-  roster's team IDs. Start in `INITIAL` with the robots outside, then send
-  `READY` so they can walk to kickoff positions. At `SET` they should
-  be in legal positions and stationary. `PLAY` enables active gameplay.
-  [RoboCup HSL Law 7](https://github.com/RoboCup-HumanoidSoccerLeague/HSL-Rules/blob/main/rules/game.tex#L26-L44)
-  `--no-gc` is for a session where an existing node supplies
-  that common ROS topic. For match launches, only use
-  `second_half_swaps_teams:=true` when team order in the incoming packets is
-  fixed at halftime. The supervisor already reacts to team order changing.
-- **Isolate components.** For the single-robot script, add `--no-vision`,
-  `--no-brain`, `--no-gc` or `--no-bridge` as needed. The multi-robot script
-  exposes the first three. Use the foreground launch commands below to
-  inspect the available arguments and to control the match supervisor.
-- **Stop.** Run `./scripts/stop.sh --sim` for a session started by the shell
-  script. Stop PumaSim separately with Ctrl+C in its terminal. The shell
-  scripts assume one demo session per host. Use a foreground launch and
-  Ctrl+C to stop an individual launch.
-
-```bash
-ros2 launch pumasim_booster_bridge robocup_demo_robot.launch.py --show-args
-ros2 launch pumasim_booster_bridge robocup_demo_match.launch.py --show-args
-
-# Single robot with only the bridge.
-./scripts/start.sh --sim robot_type:=t1 --no-vision --no-brain --no-gc
-
-# Run vision and brain in the foreground for a single K1.
-# Add enable_bridge:=false if a compatible bridge is already running.
-ros2 launch pumasim_booster_bridge robocup_demo_robot.launch.py \
-  robot_name:=blue_1 robot_type:=k1 player_role:=striker \
-  enable_vision:=true enable_brain:=true
-
-# Foreground K1 match with no automatic placement or side changes.
-ros2 launch pumasim_booster_bridge robocup_demo_match.launch.py \
-  'robots:=blue_1:70:1:striker:left,red_1:71:1:striker:left' robot_type:=k1 \
-  enable_match_supervisor:=false use_mujoco_localization:=true
-
-# Inspect one robot in a multi-robot session.
-ros2 topic echo /red_1/ground_truth/localization --once
-ros2 topic info /red_1/booster/boostercamera/head/rgb --verbose
-ros2 topic echo /red_1/cmd_vel --once
-```
-
-For single-robot mode, the Booster-facing topics live at their original
-root names. Match mode isolates them under `/<robot>/booster` while keeping
-the GameController shared. See the [bridge topic guide](src/pumasim_booster_bridge/README.md)
-for message types, RPC mappings and QoS. The RGB relay defaults to enabled for
-the demo's reliable subscriptions. It preserves capture stamps. Other
-consumers that accept best-effort images can subscribe directly to
-`/<robot>/camera/image_raw`.
-
-## Install and use Rerun
-
-**Install the C++ SDK** used by `brain`. From `demorobocup_ws`:
-
-```bash
-sudo apt install build-essential cmake curl unzip
-bash ../beijing/scripts/install_rerun_cpp.sh
-./scripts/build.sh --sim
-```
-
-The installer uses [Rerun 0.20.3](https://github.com/rerun-io/rerun/releases/tag/0.20.3)
-and builds its Arrow dependency. The default prefix is `/opt/rerun_sdk`.
-For a different prefix, export `RERUN_SDK_PREFIX` before both installation and
-build. The installer also accepts a downloaded C++ SDK zip and optional Arrow
-source archive as positional arguments. Check the build output for the
-message about Rerun being disabled if discovery fails.
-
-**Open the Viewer** with the same version as the recording SDK. The Viewer
-is a separate uv tool. It does not go in the ROS workspace environment.
-
-```bash
+./scripts/install_sim.sh --check
+grep -E '^(ENABLE_RERUN|RERUN_SDK_PREFIX)' build/brain/CMakeCache.txt
 uvx --python /usr/bin/python3 --from rerun-sdk==0.20.3 rerun --version
 ```
 
-**Record a run to disk.** Use the single-robot script, which launches the
-native `brain` launch file. With the workspace sourced, find its active config:
+You should see `ENABLE_RERUN:BOOL=ON` and `rerun-cli 0.20.3`.
+
+### Supported launches by modality
+
+| Launch | File recording (`.rrd`) | Live TCP viewer | Notes |
+| --- | --- | --- | --- |
+| `./scripts/start.sh --sim` (single robot) | Supported | Supported | Uses `brain/launch/launch.py sim:=true` and reads `config_local.yaml` |
+| `ros2 launch brain launch.py sim:=true` | Supported | Supported | Reads `config_local.yaml` directly |
+| `./scripts/start.sh --sim robots:=...` (`robocup_demo_match.launch.py`) | Disabled | Disabled | Explicitly overrides `rerunLog.enable_file=false` and `enable_tcp=false` per robot |
+| `ros2 launch pumasim_booster_bridge robocup_demo_robot.launch.py` | Disabled | Disabled | Explicitly overrides `rerunLog.enable_file=false` and `enable_tcp=false` |
+
+### Record a `.rrd` file and open it
+
+Find the active local override file in the installed `brain` share directory:
 
 ```bash
-brain_config="$(ros2 pkg prefix --share brain)/config/config_local.yaml"
-printf '%s\n' "$brain_config"
+brain_local_cfg="$(ros2 pkg prefix --share brain)/config/config_local.yaml"
+printf '%s\n' "$brain_local_cfg"
 ```
 
-Create that file or merge this block into its existing `brain_node` parameters.
-For source-controlled or shared config changes, edit the source package and
-rebuild to update the installed config. Use an absolute directory writable by
-the user running `brain`.
+Create or update that file with `enable_file: true` and a writable directory
+(create the directory first with `mkdir -p`):
 
 ```yaml
 brain_node:
@@ -274,61 +334,71 @@ brain_node:
       enable_file: true
       enable_tcp: false
       log_dir: "/tmp/pumanoids-rerun"
+      max_log_file_mins: 5.0
+      img_interval: 1
 ```
 
-Start PumaSim and the one-robot demo. Stop the session after recording, then
-choose the timestamped `.rrd` under that directory:
+Run PumaSim (Terminal 1) and the single-robot Pumanoids demo (Terminal 2), then
+stop both processes when finished. Locate and open the generated `.rrd` file:
 
 ```bash
 find /tmp/pumanoids-rerun -name '*.rrd'
-uvx --python /usr/bin/python3 --from rerun-sdk==0.20.3 rerun /absolute/path/to/recording.rrd
+uvx --python /usr/bin/python3 --from rerun-sdk==0.20.3 rerun /tmp/pumanoids-rerun/<recording>.rrd
 ```
 
-For a browser on WSL, add `--serve-web` and use the URL printed by Rerun.
-In the Viewer, inspect `field/robot`, `field/ball`, detected field lines and
-the image entities along the simulation-time timeline. Recording and viewing
-afterward keeps the live Viewer out of the simulation run.
-
-**View live.** Start the pinned Viewer:
+On WSL or headless hosts, serve the Viewer in a browser instead of a native window:
 
 ```bash
-uvx --python /usr/bin/python3 --from rerun-sdk==0.20.3 rerun --serve-web
+uvx --python /usr/bin/python3 --from rerun-sdk==0.20.3 rerun --serve-web /tmp/pumanoids-rerun/<recording>.rrd
 ```
 
-Set `rerunLog.enable_tcp: true` and
-`rerunLog.server_ip: "127.0.0.1:9876"` in the local parameters before starting
-`brain`. Open the URL printed by the Viewer. The integrated match launch
-currently disables Rerun logging for its per-robot `brain` nodes. Use the
-single-robot flow above for recordings and live inspection.
+> Recording to `.rrd` and inspecting afterward avoids running the Viewer side by
+> side with MuJoCo + ONNX on memory-constrained machines.
 
-## Validation and pending work
+### View live
 
-With ROS and the workspace sourced, run the bridge tests using uv:
+1. Start the Rerun Viewer (`0.20.3`) listening on port `9876` (add `--serve-web`
+   on WSL/headless hosts, or run without flags for the native desktop window):
+
+   ```bash
+   uvx --python /usr/bin/python3 --from rerun-sdk==0.20.3 rerun --serve-web
+   ```
+
+2. In `$(ros2 pkg prefix --share brain)/config/config_local.yaml`, enable TCP
+   streaming before launching the single-robot demo (increase `img_interval`,
+   for example to `3` or `5`, if you want lower bandwidth and latency):
+
+   ```yaml
+   brain_node:
+     ros__parameters:
+       rerunLog:
+         enable_file: false
+         enable_tcp: true
+         server_ip: "127.0.0.1:9876"
+         img_interval: 3
+   ```
+
+3. Start PumaSim (Terminal 1) and `./scripts/start.sh --sim ...` (Terminal 2).
+   In Rerun, check `field/robot`, `field/ball`, detected field lines, and camera
+   image entities on the timeline.
+
+---
+
+## Bridge tests and component details
+
+Run the bridge unit and ROS 2 integration tests from `demorobocup_ws` (with ROS
+and `install/setup.bash` sourced):
 
 ```bash
 uv run --no-project --python /usr/bin/python3 --with 'pytest>=7,<8' --with pyyaml \
   pytest -q src/pumasim_booster_bridge/test/test_booster_protocol.py
 
-PUMASIM_ROOT="$(cd ../.. && pwd)/PumaSim" PUMASIM_TEST_ROS2=1 \
+PUMASIM_ROOT="/path/to/PumaSim" PUMASIM_TEST_ROS2=1 \
 MUJOCO_GL=egl PYOPENGL_PLATFORM=egl \
 uv run --no-project --python /usr/bin/python3 --with 'pytest>=7,<8' --with pyyaml \
   pytest -q -rs src/pumasim_booster_bridge/test
 ```
 
-Set `PUMASIM_ROOT` to the actual checkout if the repositories are not
-siblings. The ROS integration tests need the compiled demo nodes. One
-optional test also needs an installed upstream demo overlay.
-
-- **Pumanoids.** Validate repeated one-robot startup with both localization
-  modes and calibrated `CameraInfo`. Verify both players in each 1v1
-  with the real GameController, including assignments, side changes and
-  recovery after a restart. Requests for kicks and get-up remain refused
-  until PumaSim registers the corresponding skill policies.
-- **PumaSim.** Implement those skill policies and verify walking handoff,
-  field placement and ground-truth frame transitions. See the
-  [simulator guide](https://github.com/LIRA-UNAM/PumaSim/blob/full_ros2topic/docs/pumanoids-demo.md).
-- **Performance.** Use the current development PC for functional checks.
-  Measure full-demo throughput and latency on a host that can sustain the
-  chosen scenario. Report render rate, ROS receive rate and simulation
-  real-time factor separately. The `fps: 30` setting specifies the capture
-  schedule in simulation time.
+See [src/pumasim_booster_bridge/README.md](src/pumasim_booster_bridge/README.md)
+for the bridge responsibility split, topic/RPC mappings, camera QoS relay
+behavior, and load measurements.

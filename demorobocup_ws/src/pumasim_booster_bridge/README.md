@@ -42,221 +42,46 @@ commands, scenario pairings, localization and Rerun.
 - **`CameraInfo`**: Pumanoids `vision_node` uses `rclcpp::SensorDataQoS()` (`BEST_EFFORT`), matching PumaSim's `/<robot>/camera/camera_info` directly (`relay_camera_info:=false` default). Set `relay_camera_info:=true` only if launching an older `RELIABLE` `CameraInfo` consumer.
 - **RGB (`image_raw`)**: `vision_node` (`image_transport::subscribe`) and `brain_node` default to `RELIABLE`, whereas PumaSim publishes `BEST_EFFORT` (`relay_rgb:=true` preserves exact `(sec, nanosec)` capture stamps). Pass `relay_rgb:=false` when consumers accept `BEST_EFFORT`.
 
-## Launch Commands
+## Setup and Combined Demo Guide
 
-Use the PumaSim `full_ros2topic` branch for the generic interfaces and the
-Pumanoids `codex/pumasim-booster-bridge` branch for this package. Run the
-processes in separate terminals with the same ROS distribution and
-`ROS_DOMAIN_ID`. Start with the bridge alone to check the connection.
+For full installation (`./scripts/install_sim.sh`), two-terminal startup with PumaSim, scenario pairing (`single_t1`, `single_k1`, 1v1, and 5v5), GameController progression, and Rerun recording/viewing, see [../../SIMULATION.md](../../SIMULATION.md).
 
-```bash
-# Once, in Pumanoids/demorobocup_ws. Use Humble instead if installed there.
-source /opt/ros/jazzy/setup.bash
-rosdep install --from-paths src/pumasim_booster_bridge \
-  src/booster_msgs src/booster_ros2_interface --ignore-src -y
-colcon build --symlink-install \
-  --packages-select booster_msgs booster_interface pumasim_booster_bridge
-source install/local_setup.bash
-```
+## Bridge Launch Files & Package-Specific Checks
 
-For PumaSim, source that same ROS distro and run
-`uv sync --locked --python "$(command -v python3)"` from the PumaSim checkout.
-In each terminal, source the appropriate setup files and use, for example,
-`export ROS_DOMAIN_ID=121`. Only the bridge and clients of Booster messages
-need the Pumanoids overlay.
+### Bridge-only and multi-robot isolation
 
-### Single robot (`blue_1`, T1)
+Start `booster_bridge` alone to verify topic translation or benchmark multi-robot throughput without `vision` or `brain`:
 
 ```bash
-# Terminal 1 (PumaSim)
-uv run --locked --no-sync pumanoids-sim run --config single_t1 --headless --ros2
-
-# Terminal 2 (Pumanoids bridge only)
+# Single-robot root layout
 ros2 launch pumasim_booster_bridge booster_bridge.launch.py \
   robots:=blue_1 robot_type:=t1 layout:=root relay_rgb:=true
+
+# 10-robot single-process namespaced bridge (5v5 benchmark / fleet)
+ros2 launch pumasim_booster_bridge booster_bridge.launch.py \
+  robots:=blue_1,blue_2,blue_3,blue_4,blue_5,red_1,red_2,red_3,red_4,red_5 \
+  layout:=namespaced single_process:=true relay_rgb:=true
 ```
 
-Replace `single_t1` with `single_k1` and `robot_type:=t1` with
-`robot_type:=k1` to run K1. In a third terminal with the Pumanoids overlay,
-verify the state and the absolute/relative localization outputs:
-
-```bash
-ros2 topic list -t
-ros2 topic echo /low_state --once
-ros2 topic echo /blue_1/ground_truth/localization --once
-ros2 topic echo /odometer_state --once
-ros2 topic hz /boostercamera/head/rgb
-```
-
-To verify translation in the other direction, start
-`ros2 topic echo /LocoApiTopicResp` in an observer terminal and send a head
-request. The bridge forwards it to `/blue_1/joint_targets`. Observe the
-measured response on `/blue_1/head_pose` or on the translated `/head_pose`.
+To verify RPC translation in the reverse direction (when running `layout:=root` for `blue_1`), monitor `ros2 topic echo /LocoApiTopicResp` and send a head request (`api_id: 2004`). The bridge forwards it to `/blue_1/joint_targets` and relays measured pose on `/head_pose`:
 
 ```bash
 ros2 topic pub --once /LocoApiTopicReq booster_msgs/msg/RpcReqMsg \
   '{uuid: head-smoke-1, header: "{\"api_id\":2004,\"expect_response\":true}", body: "{\"pitch\":0.15,\"yaw\":0.4}"}'
 ```
 
-When the external `brain` and `vision` packages and models are installed,
-stop the bridge-only launch and use the combined launch. It starts its own
-bridge. The GameController receiver runs separately and publishes one shared
-`/robocup/game_controller` stream.
+### Combined robot & match launch behavior
 
-```bash
-ros2 launch pumasim_booster_bridge robocup_demo_robot.launch.py \
-  robot_name:=blue_1 robot_type:=t1 namespaced:=false \
-  team_id:=70 player_id:=1 player_role:=striker \
-  enable_vision:=true enable_brain:=true
-```
-
-The launch also accepts `detection_model_path` and `segmentation_model_path`
-when the vision models are installed outside their package defaults.
-With the GameController package installed and a referee broadcasting match
-state, start one receiver in a separate terminal on the same ROS domain:
-
-```bash
-ros2 run game_controller game_controller_node --ros-args -p port:=3838
-```
-
-Set the team's `team_id` and each `player_id` to match the referee configuration.
-
-### Multi-robot demo
-
-Start a PumaSim scenario YAML with a walking T1 named `blue_1` and a walking
-K1 named `red_1`, then pass the YAML path to `pumanoids-sim run --config`.
-Run each launch below in its own terminal. Enable vision on both if available.
-
-```bash
-ros2 launch pumasim_booster_bridge robocup_demo_robot.launch.py \
-  robot_name:=blue_1 robot_type:=t1 namespaced:=true \
-  team_id:=70 player_id:=1 player_role:=striker \
-  enable_vision:=false enable_brain:=true
-
-ros2 launch pumasim_booster_bridge robocup_demo_robot.launch.py \
-  robot_name:=red_1 robot_type:=k1 namespaced:=true \
-  team_id:=71 player_id:=3 player_role:=goal_keeper \
-  enable_vision:=false enable_brain:=true
-```
-
-### 10-robot bridge only (5v5 benchmark / multi-robot fleet)
-
-```bash
-ros2 launch pumasim_booster_bridge booster_bridge.launch.py \
-  robots:=blue_1,blue_2,blue_3,blue_4,blue_5,red_1,red_2,red_3,red_4,red_5 \
-  layout:=namespaced single_process:=true relay_rgb:=true
-```
-
-## Natural Workflow with `--sim` (`scripts/build.sh` and `scripts/start.sh`)
-
-You can compile and launch directly using the native `demorobocup_ws` scripts with the simulation flag, leaving physical robot defaults unchanged when omitted:
-
-```bash
-cd /mnt/d/Repositorios/Pumanoids/demorobocup_ws
-source /opt/ros/jazzy/setup.bash
-
-# Build (auto-detects ONNXRUNTIME_ROOT, BOOSTER_SDK_INCLUDE_DIR, behaviortree_cpp,
-# and /opt/rerun_sdk or ~/.local/rerun_sdk if installed)
-./scripts/build.sh --sim
-
-# Start simulation bridge + vision ONNX + brain + game_controller for one robot
-# (default: internal SelfLocate localization; add use_mujoco_localization:=true or
-#  localization:=mujoco to feed /<robot>/ground_truth/localization directly to brain)
-./scripts/start.sh --sim robot:=blue_1 robot_type:=t1 role:=striker number_of_players:=1 gc_ip:=127.0.0.1
-
-# Stop demo/bridge processes cleanly without root or killing PumaSim
-./scripts/stop.sh --sim
-```
-
-Individual component scripts also accept `--sim` (`scripts/start_vision.sh --sim`, `scripts/start_brain.sh --sim ...`, `scripts/start_game_controller.sh --sim`), and native launch files accept `sim:=true` (`vision/launch/launch.py`, `brain/launch/launch.py`, `game_controller/launch/launch.py`). `brain/launch/launch.py` and `robocup_demo_robot.launch.py` expose `use_mujoco_localization:=false|true` (sets `locator.use_mujoco_localization` and `locator.mujoco_localization_topic`, defaulting to `/<robot_name>/ground_truth/localization`). `game_controller` defaults `enable_ip_white_list` to `false` when `sim:=true` (overridable via `gc_whitelist:=true gc_whitelist_ips:=...`).
-
-For multi-robot simulation on a single host, `scripts/start.sh --sim robots:=blue_1:70:1:goal_keeper:left,blue_2:70:2:striker:right,...` launches [robocup_demo_match.launch.py](launch/robocup_demo_match.launch.py) (1 shared `game_controller_node`, 1 `booster_bridge` with `single_process:=true layout:=namespaced`, 1 `match_supervisor` reading `/robocup/game_controller` to update PumaSim `/<robot>/set_field_flip` and sideline `/<robot>/set_pose`, and N isolated `vision`/`brain` instances communicating over UDP `SO_REUSEPORT`).
-
-## Building `vision`, `brain`, and `pumasim_booster_bridge` for PumaSim (Jazzy)
-
-From `demorobocup_ws`:
-
-```bash
-source /opt/ros/jazzy/setup.bash
-rosdep install --from-paths src/pumasim_booster_bridge \
-  src/booster_msgs src/booster_ros2_interface src/vision src/brain --ignore-src -y
-
-# 1. Message packages + bridge
-colcon build --symlink-install \
-  --packages-select booster_msgs booster_interface vision_interface game_controller_interface pumasim_booster_bridge
-source install/local_setup.bash
-
-# 2. Vision (ONNX detection + segmentation, no CUDA/TensorRT required)
-ONNXRUNTIME_ROOT=/mnt/d/Repositorios/BoosterSoccerSim/.upstream/onnxruntime-linux-x64-1.23.2 \
-  colcon build --packages-select vision --symlink-install \
-  --cmake-args -DENABLE_ONNX=ON
-
-# 3. Brain (simulation profile: omits private booster_internal; keeps rerun_sdk enabled when installed)
-colcon build --packages-select brain --symlink-install \
-  --cmake-args \
-  -DPUMASIM_SIMULATION_PROFILE=ON \
-  -DENABLE_RERUN=ON \
-  -DCMAKE_PREFIX_PATH="$HOME/.local/rerun_sdk" \
-  -DBOOSTER_SDK_INCLUDE_DIR=/mnt/d/Repositorios/BoosterSoccerSim/.upstream/booster_robotics_sdk/include \
-  -Dbehaviortree_cpp_DIR=/mnt/d/Repositorios/BoosterSoccerSim/.upstream/robocup_demo/install_jazzy_full/behaviortree_cpp/share/behaviortree_cpp/cmake
-
-source install/setup.bash
-```
-
-Notes on build variants:
-
-- Physical robot builds keep defaults (`ENABLE_TENSORRT=ON` in `vision`, `ENABLE_RERUN=ON` and `ENABLE_BOOSTER_INTERNAL_SDK=ON` in `brain`).
-- In simulation builds, missing `ONNXRUNTIME_ROOT` / headers or missing `.onnx` files fail explicitly; `RobotClient::walkMode()` returns `-1` with an explicit error log instead of stubbing private internal APIs.
-- ONNX simulation models bundled in `src/vision/model/`:
-  - Detection: `model/sim_data_det_0126.onnx` (`sha256: 4410f041...`, `320x320` FP32 input, `CPUExecutionProvider`)
-  - Segmentation: `model/sim_data_seg_0126.onnx` (`sha256: fdcfa2cb...`, `320x320` FP32 input, `CPUExecutionProvider`)
-
-## Running Reproducible `single_t1` Modes
-
-In every terminal, source ROS 2 Jazzy + `demorobocup_ws/install/setup.bash` (for PumaSim use `uv sync --locked --python "$(command -v python3)"` inside PumaSim), and set the same `ROS_DOMAIN_ID` (and `ros2_local.py` SHM profile when running locally on the same host).
-
-1. **Terminal 1 — PumaSim (`single_t1`, fixed)**
-
-```bash
-cd /mnt/d/Repositorios/PumaSim
-ROS_DOMAIN_ID=121 MUJOCO_GL=egl PYOPENGL_PLATFORM=egl \
-  uv run --locked --no-sync python tools/ros2_local.py \
-  pumanoids-sim run --config single_t1 --headless --ros2
-```
-
-2. **Mode A (Control) — Bridge only**
-
-```bash
-cd /mnt/d/Repositorios/Pumanoids/demorobocup_ws
-source /opt/ros/jazzy/setup.bash && source install/setup.bash
-ROS_DOMAIN_ID=121 ros2 launch pumasim_booster_bridge robocup_demo_robot.launch.py \
-  robot_name:=blue_1 robot_type:=t1 namespaced:=false \
-  enable_vision:=false enable_brain:=false
-```
-
-3. **Mode B — Bridge + ONNX Vision**
-
-```bash
-ROS_DOMAIN_ID=121 ros2 launch pumasim_booster_bridge robocup_demo_robot.launch.py \
-  robot_name:=blue_1 robot_type:=t1 namespaced:=false \
-  enable_vision:=true enable_brain:=false \
-  detection_model_path:=model/sim_data_det_0126.onnx \
-  segmentation_model_path:=model/sim_data_seg_0126.onnx
-```
-
-4. **Mode C — Full Closed Loop (Bridge + ONNX Vision + Pumanoids `brain` + GameController)**
-
-```bash
-ROS_DOMAIN_ID=121 ros2 launch pumasim_booster_bridge robocup_demo_robot.launch.py \
-  robot_name:=blue_1 robot_type:=t1 namespaced:=false \
-  team_id:=70 player_id:=1 player_role:=striker number_of_players:=1 \
-  game_control_ip:=127.0.0.1 enable_vision:=true enable_brain:=true
-```
-
-Runtime notes:
-- Start `/robocup/game_controller` (or `ros2 run game_controller game_controller_node --ros-args -p port:=3838`) so `brain` enters `PLAY`.
-- `brain` prints high-volume console status in its startup burst; keep process logs directed to a terminal or file rather than an un-drained small pipe.
-- Runtime tests were executed on ROS 2 Jazzy (Humble container/installation not present on this host).
+- `robocup_demo_robot.launch.py` (`enable_bridge`, `enable_vision`, `enable_brain`, `namespaced`, `use_mujoco_localization`) maps camera, odometry, Booster RPCs, and TF either at root (`namespaced:=false`) or under `/<robot>/booster` (`namespaced:=true`). When `robocup_demo_robot.launch.py` launches `brain_<robot>`, it sets `rerunLog.enable_file=false` and `rerunLog.enable_tcp=false` (use single-robot `./scripts/start.sh --sim` / `brain/launch/launch.py sim:=true` for Rerun).
+- `robocup_demo_match.launch.py` launches 1 shared `game_controller_node`, 1 `booster_bridge` (`single_process:=true layout:=namespaced`), 1 `match_supervisor` reading `/robocup/game_controller` to update PumaSim `/<robot>/set_field_flip` and sideline `/<robot>/set_pose`, and N isolated `vision`/`brain` instances communicating over UDP `SO_REUSEPORT`.
+- Individual component scripts also accept `--sim` (`scripts/start_vision.sh --sim`, `scripts/start_brain.sh --sim ...`, `scripts/start_game_controller.sh --sim`), and native launch files accept `sim:=true`. `game_controller` defaults `enable_ip_white_list` to `false` when `sim:=true` (overridable via `gc_whitelist:=true gc_whitelist_ips:=...`).
+- Simulation build profile notes (`./scripts/build.sh --sim`):
+  - Physical robot builds keep defaults (`ENABLE_TENSORRT=ON` in `vision`, `ENABLE_RERUN=ON` and `ENABLE_BOOSTER_INTERNAL_SDK=ON` in `brain`).
+  - Simulation builds enable `ENABLE_ONNX=ON` in `vision` and `PUMASIM_SIMULATION_PROFILE=ON` in `brain` (disables private `booster_internal`; `RobotClient::walkMode()` returns `-1` with an explicit error log instead of stubbing private internal APIs).
+  - ONNX simulation models bundled in `demorobocup_ws/src/vision/model/`:
+    - Detection: `sim_data_det_0126.onnx` (`sha256: 4410f041...`, `320x320` FP32 input, `CPUExecutionProvider`)
+    - Segmentation: `sim_data_seg_0126.onnx` (`sha256: fdcfa2cb...`, `320x320` FP32 input, `CPUExecutionProvider`)
+- `brain` prints high-volume console status in its startup burst; keep process logs directed to a terminal or log file rather than an un-drained small pipe.
 
 ## Running Python Scripts & Tests with `uv`
 
