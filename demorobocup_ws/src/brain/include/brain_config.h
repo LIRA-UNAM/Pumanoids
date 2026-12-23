@@ -84,9 +84,11 @@ public:
     double headYawLimitLeft = 1.1;
     double headYawLimitRight = -1.1;
     double headPitchLimitUp = 0.2; // 这个角度足以看到全场, 更高更远的信息全是干扰，k1 realsense 0.3 to 0.2
+    double headPitchLimitDown = 1.22;
 
     // 速度上限
     double vxLimit = 1.2;
+    double vxMin = -1.2;
     double vyLimit = 0.4;
     double vthetaLimit = 1.5;
 

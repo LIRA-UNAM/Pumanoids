@@ -4,37 +4,84 @@
    <include path="./subtree_locate.xml" />
    <BehaviorTree ID="GoalKeeperPlay">
       <ReactiveSequence>
-         <Analyze2 />
-         <SelfLocate mode="trust_direction" />
-         <SubTree ID="Locate" _autoremap="true" _while="decision!='find'" />
+         <!-- Original Pumanoids goalkeeper preserved for A/B comparison & physical fallback -->
+         <ReactiveSequence _while="goalkeeper_engine == 'legacy'" name="Legacy Goalkeeper">
+            <Analyze2 />
+            <SelfLocate mode="trust_direction" />
+            <SubTree ID="Locate" _autoremap="true" _while="decision!='find'" />
 
-         <ReactiveSequence _while="wait_for_opponent_kickoff" name="等待对方开球">
-            <SubTree ID="CamFindAndTrackBall" _autoremap="true" />
-            <SetVelocity />
+            <ReactiveSequence _while="wait_for_opponent_kickoff" name="Wait for opponent kickoff (legacy)">
+               <SubTree ID="CamFindAndTrackBall" _autoremap="true" />
+               <SetVelocity />
+            </ReactiveSequence>
+
+            <ReactiveSequence _while="!wait_for_opponent_kickoff" name="Normal play (legacy)">
+               <Sequence _while="ball_out">
+                  <SubTree ID="CamFindAndTrackBall" _autoremap="true" />
+                  <GoBackInField />
+                  <SubTree ID="Locate" _autoremap="true" _while="decision!='find'" />
+               </Sequence>
+
+               <ReactiveSequence _while="!ball_out">
+                  <SubTree ID="CamFindAndTrackBall" _autoremap="true" />
+                  <CalcKickDir />
+                  <Sequence>
+                     <ReactiveSequence _while="goalie_mode == 'block_kick' || goalie_mode == 'intercept_kick'">
+                        <RLVisionKick min_msec_kick="1500" max_msec_kick="7000" range="3.5" />
+                     </ReactiveSequence>
+                     <ReactiveSequence _while="goalie_mode == 'guard_idle'">
+                        <GoalieIdleHome dist_to_goalline="1.0" vx_limit="0.7" vy_limit="0.5"
+                           pos_tolerance="0.45" theta_tolerance="0.40" />
+                     </ReactiveSequence>
+                     <ReactiveSequence _while="goalie_mode == 'guard_defend'">
+                        <Intercept2 dist_to_goalline="1.0" />
+                     </ReactiveSequence>
+                  </Sequence>
+               </ReactiveSequence>
+            </ReactiveSequence>
          </ReactiveSequence>
 
-         <ReactiveSequence _while="!wait_for_opponent_kickoff" name="守门员正常比赛">
-            <Sequence _while="ball_out">
-               <SubTree ID="CamFindAndTrackBall" _autoremap="true" />
-               <GoBackInField />
-               <SubTree ID="Locate" _autoremap="true" _while="decision!='find'" />
-            </Sequence>
+         <!-- Modular v2 Goalkeeper (adapted from T2 for T1 & K1) -->
+         <ReactiveSequence _while="goalkeeper_engine != 'legacy'" name="Modular Goalkeeper v2">
+            <SelfLocate mode="trust_direction" />
+            <SubTree ID="Locate" _autoremap="true" _while="decision!='find' &amp;&amp; decision!='recover'" />
 
-            <ReactiveSequence _while="!ball_out">
+            <ReactiveSequence _while="wait_for_opponent_kickoff" name="Wait for opponent kickoff (v2)">
                <SubTree ID="CamFindAndTrackBall" _autoremap="true" />
-               <CalcKickDir />
-               <Sequence>
-                  <ReactiveSequence _while="goalie_mode == 'block_kick' || goalie_mode == 'intercept_kick'">
-                     <RLVisionKick min_msec_kick="1500" max_msec_kick="7000" range="3.5" />
-                  </ReactiveSequence>
-                  <ReactiveSequence _while="goalie_mode == 'guard_idle'">
-                     <GoalieIdleHome dist_to_goalline="1.0" vx_limit="0.7" vy_limit="0.5"
-                        pos_tolerance="0.45" theta_tolerance="0.40" />
-                  </ReactiveSequence>
-                  <ReactiveSequence _while="goalie_mode == 'guard_defend'">
-                     <Intercept2 dist_to_goalline="1.0" />
-                  </ReactiveSequence>
+               <SetVelocity />
+            </ReactiveSequence>
+
+            <ReactiveSequence _while="!wait_for_opponent_kickoff" name="Active play (v2)">
+               <Sequence _while="ball_out">
+                  <SubTree ID="CamFindAndTrackBall" _autoremap="true" />
+                  <GoBackInField />
+                  <SubTree ID="Locate" _autoremap="true" _while="decision!='find'" />
                </Sequence>
+
+               <ReactiveSequence _while="!ball_out" name="Normal play (v2)">
+                  <!-- Attack mode: reactive so incoming shots preempt chase/adjust/kick -->
+                  <ReactiveSequence _while="goalkeeper_v2_mode == 'attack'">
+                     <SubTree ID="CamFindAndTrackBall" _autoremap="true" />
+                     <GoalieDecide decision_out="{decision}" decision_in="{decision}" chase_threshold="1.1" />
+                     <GoalkeeperBlockShot _while="decision == 'block_shot'" />
+                     <GoToGoalBlockingPosition _while="decision == 'find'" />
+                     <GoToGoalBlockingPosition _while="decision == 'recover'" />
+                     <GoToGoalBlockingPosition _while="decision == 'retreat'" />
+                     <Chase _while="decision == 'chase'" vx_limit="0.85" vy_limit="0.45" vtheta_limit="1.0" dist="0.35" safe_dist="0.55" />
+                     <Adjust _while="decision == 'adjust'" turn_threshold="0.2" range="0.45" vx_limit="0.6" vy_limit="0.45" vtheta_limit="1.0" />
+                     <Kick _while="decision == 'kick' &amp;&amp; goalie_kick_type == 'default'" />
+                     <RLVisionKick _while="decision == 'kick' &amp;&amp; goalie_kick_type == 'visual'" />
+                  </ReactiveSequence>
+
+                  <!-- Guard-only mode: bisector defense + shot blocking without chasing out -->
+                  <ReactiveSequence _while="goalkeeper_v2_mode == 'guard'">
+                     <SubTree ID="CamFindAndTrackBall" _autoremap="true" />
+                     <GoalieDecide decision_out="{decision}" decision_in="{decision}" />
+                     <GoToReadyPosition _while="!ball_location_known &amp;&amp; !tm_ball_pos_reliable" />
+                     <GoalkeeperBlockShot _while="(ball_location_known || tm_ball_pos_reliable) &amp;&amp; decision == 'block_shot'" />
+                     <GoToGoalBlockingPosition _while="(ball_location_known || tm_ball_pos_reliable) &amp;&amp; decision != 'block_shot'" />
+                  </ReactiveSequence>
+               </ReactiveSequence>
             </ReactiveSequence>
          </ReactiveSequence>
       </ReactiveSequence>

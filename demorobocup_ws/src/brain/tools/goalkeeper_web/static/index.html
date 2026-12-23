@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Pumanoids Goalkeeper — Telemetría y Ajuste en Vivo</title>
+  <style>
+    :root { --bg:#0e141b; --card:#16202b; --border:#243445; --text:#e6edf3; --muted:#8fa3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --danger:#ef4444; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
+    header { display:flex; align-items:center; justify-content:space-between; padding:12px 18px; background:var(--card); border-bottom:1px solid var(--border); gap:12px; flex-wrap:wrap; }
+    header h1 { margin:0; font-size:17px; }
+    .pill { display:inline-block; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600; background:#233142; color:var(--muted); }
+    .pill.ok { background:#143824; color:var(--ok); }
+    .pill.warn { background:#3b2b10; color:var(--warn); }
+    .pill.danger { background:#3f181a; color:var(--danger); }
+    main { display:grid; grid-template-columns: 1.15fr 1fr; gap:14px; padding:14px; max-width:1600px; margin:0 auto; }
+    @media (max-width:1050px) { main { grid-template-columns:1fr; } }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:12px 14px; margin-bottom:12px; }
+    .card h2 { margin:0 0 10px; font-size:14px; color:var(--accent); text-transform:uppercase; letter-spacing:.04em; }
+    .grid2 { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 14px; font-size:13px; }
+    .kv { display:flex; justify-content:space-between; border-bottom:1px dashed #223040; padding:3px 0; gap:8px; }
+    .kv span:first-child { color:var(--muted); }
+    .kv strong { font-family:ui-monospace,Consolas,monospace; font-weight:600; }
+    svg#field { width:100%; height:310px; background:#0b2a19; border:1px solid #2b5a3d; border-radius:8px; display:block; }
+    .btnbar { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
+    button { background:#1f354d; color:var(--text); border:1px solid #35577c; border-radius:6px; padding:6px 12px; cursor:pointer; font-size:12px; font-weight:600; }
+    button:hover { background:#2a4869; }
+    button.primary { background:#0284c7; border-color:#38bdf8; }
+    button.primary:hover { background:#0369a1; }
+    details { border:1px solid var(--border); border-radius:8px; margin-bottom:8px; padding:6px 10px; background:#121b24; }
+    summary { cursor:pointer; font-weight:600; font-size:13px; color:#cbd5e1; padding:4px 0; }
+    .param-row { display:grid; grid-template-columns: 1.4fr 110px 52px; gap:8px; align-items:center; padding:5px 0; border-top:1px solid #1e2c3a; font-size:12px; }
+    .param-row small { display:block; color:var(--muted); font-size:11px; }
+    input, select { width:100%; background:#0c131a; color:var(--text); border:1px solid #2c4157; border-radius:5px; padding:4px 6px; font-family:ui-monospace,Consolas,monospace; font-size:12px; }
+    table { width:100%; border-collapse:collapse; font-size:12px; font-family:ui-monospace,Consolas,monospace; }
+    th, td { text-align:left; padding:4px 6px; border-bottom:1px solid #223040; }
+    th { color:var(--muted); font-family:inherit; }
+    #msg { font-size:12px; min-height:18px; color:var(--ok); }
+    #msg.err { color:var(--danger); }
+  </style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Pumanoids Goalkeeper — Telemetría y Ajuste en Vivo</h1>
+    <small id="meta" style="color:var(--muted)"></small>
+  </div>
+  <div>
+    <span id="connPill" class="pill">DESCONECTADO</span>
+    <span id="decPill" class="pill">decision: -</span>
+    <span id="engPill" class="pill">engine: -</span>
+    <a href="/api/log/download" style="color:var(--accent);font-size:12px;margin-left:8px;">Descargar JSONL</a>
+  </div>
+</header>
+
+<main>
+  <section>
+    <div class="card">
+      <h2>Vista Táctica (Mitad Propia)</h2>
+      <svg id="field" viewBox="-7.5 -4.9 9.0 9.8"></svg>
+    </div>
+
+    <div class="card">
+      <h2>Decisión, Percepción, Localización y Habilidades</h2>
+      <div class="grid2" id="coreStats"></div>
+    </div>
+
+    <div class="card">
+      <h2>Predicción, Intercepción, Comandos y Latencias</h2>
+      <div class="grid2" id="predStats"></div>
+    </div>
+
+    <div class="card">
+      <h2>Comunicación con Compañeros</h2>
+      <div class="grid2" id="commSummary" style="margin-bottom:8px;"></div>
+      <table>
+        <thead><tr><th>ID</th><th>Rol</th><th>Vivo</th><th>Líder</th><th>Coste</th><th>Balón</th><th>Edad (ms)</th><th>Pose (x,y)</th></tr></thead>
+        <tbody id="tmBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <div class="card">
+      <h2>Ajuste de Parámetros en Vivo (sin recompilar)</h2>
+      <div class="btnbar">
+        <button class="primary" onclick="applyAll(false)">Aplicar en Vivo</button>
+        <button onclick="applyAll(true)">Aplicar y Guardar YAML</button>
+        <button onclick="loadPreset('t1')">Preset T1</button>
+        <button onclick="loadPreset('k1')">Preset K1</button>
+        <button onclick="loadPreset('legacy')">Modo Legacy</button>
+        <button onclick="refreshConfig()">Recargar desde ROS</button>
+      </div>
+      <div id="msg"></div>
+      <div id="paramContainer"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+let SCHEMA_DATA = null;
+let CURRENT_VALUES = {};
+
+function fmt(v, d=2) {
+  if (v === null || v === undefined || Number.isNaN(v)) return '-';
+  if (typeof v === 'number') return v.toFixed(d);
+  return String(v);
+}
+
+function kvHtml(rows) {
+  return rows.map(([k, v]) => `<div class="kv"><span>${k}</span><strong>${v}</strong></div>`).join('');
+}
+
+function renderField(s) {
+  const svg = document.getElementById('field');
+  const L = s.field_length || 14.16, W = s.field_width || 9.22, gw = s.goal_width || 2.6;
+  const ownX = -L / 2;
+  const blX = s.block_line_x || (ownX + 0.5);
+  // Flip Y so +Y (left) is up in SVG: y_svg = -y
+  let out = `
+    <rect x="${ownX}" y="${-W/2}" width="${L/2 + 1.2}" height="${W}" fill="none" stroke="#86efac" stroke-width="0.05"/>
+    <rect x="${ownX - 0.35}" y="${-gw/2}" width="0.35" height="${gw}" fill="rgba(255,255,255,0.08)" stroke="#ffffff" stroke-width="0.07"/>
+    <rect x="${ownX}" y="-3.096" width="3.24" height="6.192" fill="none" stroke="#86efac" stroke-width="0.04" opacity="0.7"/>
+    <rect x="${ownX}" y="-2.0" width="1.345" height="4.0" fill="none" stroke="#86efac" stroke-width="0.04" opacity="0.7"/>
+    <line x1="${blX}" y1="${-gw/2 - 0.3}" x2="${blX}" y2="${gw/2 + 0.3}" stroke="#38bdf8" stroke-width="0.04" stroke-dasharray="0.15,0.12"/>
+  `;
+  if (Array.isArray(s.trajectory) && s.trajectory.length > 1) {
+    const pts = s.trajectory.map(p => `${p[0].toFixed(2)},${(-p[1]).toFixed(2)}`).join(' ');
+    out += `<polyline points="${pts}" fill="none" stroke="#f59e0b" stroke-width="0.06"/>`;
+  }
+  if (Array.isArray(s.observations)) {
+    for (const p of s.observations) {
+      out += `<circle cx="${p[0]}" cy="${-p[1]}" r="0.06" fill="#fde047" opacity="0.75"/>`;
+    }
+  }
+  if (s.threatens_goal) {
+    out += `<circle cx="${s.intercept_x}" cy="${-s.intercept_y}" r="0.16" fill="none" stroke="#ef4444" stroke-width="0.07"/>`;
+    out += `<circle cx="${s.block_target_field_x}" cy="${-s.block_target_field_y}" r="0.13" fill="#ef4444" opacity="0.8"/>`;
+  }
+  if (s.team_ball_reliable) {
+    out += `<circle cx="${s.team_ball_x}" cy="${-s.team_ball_y}" r="0.14" fill="none" stroke="#facc15" stroke-width="0.05" stroke-dasharray="0.08,0.06"/>`;
+  }
+  if (s.ball_location_known || s.ball_detected) {
+    out += `<circle cx="${s.ball_x}" cy="${-s.ball_y}" r="0.13" fill="${s.ball_detected ? '#f97316' : '#a16207'}" stroke="#fff" stroke-width="0.03"/>`;
+  }
+  // Robot pose + heading arrow
+  const rx = s.robot_x || 0, ry = -(s.robot_y || 0), th = -(s.robot_theta || 0);
+  const hx = rx + 0.55 * Math.cos(th), hy = ry + 0.55 * Math.sin(th);
+  out += `<circle cx="${rx}" cy="${ry}" r="0.24" fill="#38bdf8" stroke="#fff" stroke-width="0.05"/>`;
+  out += `<line x1="${rx}" y1="${ry}" x2="${hx}" y2="${hy}" stroke="#fff" stroke-width="0.07"/>`;
+  svg.innerHTML = out;
+}
+
+function renderStatus(resp) {
+  const pill = document.getElementById('connPill');
+  if (!resp.connected || !resp.status) {
+    pill.textContent = 'DESCONECTADO';
+    pill.className = 'pill danger';
+    return;
+  }
+  const s = resp.status;
+  pill.textContent = `CONECTADO (${fmt(resp.stale_sec,2)}s)`;
+  pill.className = 'pill ok';
+  const dp = document.getElementById('decPill');
+  dp.textContent = `${s.decision} (${s.decision_reason || '-'})`;
+  dp.className = 'pill ' + (s.decision === 'block_shot' ? 'danger' : (s.decision === 'kick' || s.decision === 'chase' ? 'warn' : 'ok'));
+  document.getElementById('engPill').textContent = `engine=${s.engine} mode=${s.goalkeeper_mode}`;
+
+  renderField(s);
+
+  document.getElementById('coreStats').innerHTML = kvHtml([
+    ['Pose robot (x, y, θ)', `${fmt(s.robot_x)}, ${fmt(s.robot_y)}, ${fmt(s.robot_theta)}`],
+    ['Localización', `${s.odom_calibrated ? 'OK' : 'NO'} (${s.use_mujoco_localization ? 'MuJoCo' : 'SelfLocate'}, ${fmt(s.localization_age_msec,0)}ms)`],
+    ['Decisión / Motivo', `${s.decision} / ${s.decision_reason}`],
+    ['Percepción / Cámara', `${s.perception_state} / ${s.camera_mode}`],
+    ['Balón fuente / det', `${s.active_ball_source} (det=${s.ball_detected}, conf=${fmt(s.ball_confidence,0)}%)`],
+    ['Balón campo (x, y) / dist', `(${fmt(s.ball_x)}, ${fmt(s.ball_y)}) / ${fmt(s.ball_range)}m`],
+    ['Balón vel est (vx, vy, |v|)', `(${fmt(s.velocity_x)}, ${fmt(s.velocity_y)}, ${fmt(s.speed)} m/s)`],
+    ['Skills (visual_kick / get_up)', `${s.skill_visual_kick_available ? 'OK' : '501/NO'} / ${s.skill_get_up_available ? 'OK' : 'NO'}`],
+    ['Rechazos (jump/out/rear)', `${s.rejected_local_jump_count}/${s.rejected_outside_field_count}/${s.rejected_behind_ball_count}`],
+    ['Juego / Marcador', `${s.game_state} (${s.own_score}:${s.opponent_score})`],
+  ]);
+
+  document.getElementById('predStats').innerHTML = kvHtml([
+    ['Predictor estado', `${s.prediction_valid ? 'VALID' : 'WAIT'} (${s.prediction_reason})`],
+    ['Amenaza / Hold', `threat=${s.threatens_goal} (cur=${s.prediction_current_threat}, hold=${s.prediction_held_threat})`],
+    ['Intercepción (x, y, t)', `(${fmt(s.intercept_x)}, ${fmt(s.intercept_y)}, ${fmt(s.time_to_intercept)}s)`],
+    ['Objetivo bloqueo', `(${fmt(s.block_target_field_x)}, ${fmt(s.block_target_field_y)}) [${s.block_target_source}]`],
+    ['Adelantada / Frontal / Urg', `fwd=${s.forward_intercept_active}, front=${s.front_intercept}, urg=${s.urgent_block}`],
+    ['Ajuste (R²x, rms, N)', `${fmt(s.r_squared_x,3)}, ${fmt(s.residual,3)}m, N=${s.sample_count}`],
+    ['Cmd pedido (vx,vy,vθ)', `${fmt(s.command_requested_x)}, ${fmt(s.command_requested_y)}, ${fmt(s.command_requested_theta)}`],
+    ['Cmd enviado (vx,vy,vθ)', `${fmt(s.command_sent_x)}, ${fmt(s.command_sent_y)}, ${fmt(s.command_sent_theta)}`],
+    ['Odom medido (vx,vy,|v|)', `${fmt(s.odom_velocity_x)}, ${fmt(s.odom_velocity_y)}, ${fmt(s.odom_speed)} m/s`],
+    ['Latencia det→dec→cmd→mov', `${fmt(s.estimated_detection_latency_msec,0)} / ${fmt(s.detection_to_decision_msec,0)} / ${fmt(s.decision_to_command_msec,0)} / ${fmt(s.decision_to_motion_msec,0)} ms (${s.reaction_stage})`],
+  ]);
+
+  document.getElementById('commSummary').innerHTML = kvHtml([
+    ['Comms activo / Autónomo', `${s.team_communication_active} / ${s.autonomous_no_comm}`],
+    ['Compañeros vivos / Líder', `${s.alive_teammate_count} / lead=${s.team_lead}`],
+    ['Balón equipo confiable', `${s.team_ball_reliable} (P${s.team_ball_provider_id}, ${fmt(s.team_ball_age_msec,0)}ms)`],
+    ['Reclamo (may / cost)', `${s.goalkeeper_may_claim} / ${fmt(s.claim_cost,2)}`],
+  ]);
+
+  const tb = document.getElementById('tmBody');
+  tb.innerHTML = (s.teammates || []).map(t => `
+    <tr>
+      <td>P${t.player_id}</td><td>${t.role}</td><td>${t.alive ? 'SI' : 'NO'}</td>
+      <td>${t.lead ? 'SI' : '-'}</td><td>${fmt(t.cost,1)}</td>
+      <td>${t.ball_detected ? `(${fmt(t.ball_x,1)},${fmt(t.ball_y,1)})` : '-'}</td>
+      <td>${fmt(t.comm_age_msec,0)}</td><td>(${fmt(t.pose_x,1)},${fmt(t.pose_y,1)})</td>
+    </tr>
+  `).join('');
+}
+
+function buildParamForm() {
+  const container = document.getElementById('paramContainer');
+  container.innerHTML = '';
+  for (const grp of SCHEMA_DATA.groups) {
+    const det = document.createElement('details');
+    if (grp.id === 'engine' || grp.id === 'positioning' || grp.id === 'prediction') det.open = true;
+    const sum = document.createElement('summary');
+    sum.textContent = grp.title;
+    det.appendChild(sum);
+    for (const [key, spec] of Object.entries(SCHEMA_DATA.schema)) {
+      if (spec.group !== grp.id) continue;
+      const row = document.createElement('div');
+      row.className = 'param-row';
+      const val = CURRENT_VALUES[key] !== undefined ? CURRENT_VALUES[key] : spec.t1;
+      let inputHtml = '';
+      if (spec.type === 'bool') {
+        inputHtml = `<select data-key="${key}"><option value="true" ${val ? 'selected':''}>true</option><option value="false" ${!val ? 'selected':''}>false</option></select>`;
+      } else if (spec.choices) {
+        inputHtml = `<select data-key="${key}">${spec.choices.map(c => `<option value="${c}" ${val===c?'selected':''}>${c}</option>`).join('')}</select>`;
+      } else {
+        inputHtml = `<input data-key="${key}" type="number" step="${spec.step || 'any'}" value="${val}" />`;
+      }
+      row.innerHTML = `<div><code>${key}</code><small>${spec.description}</small></div>${inputHtml}<span style="color:var(--muted)">${spec.unit || ''}</span>`;
+      det.appendChild(row);
+    }
+    container.appendChild(det);
+  }
+}
+
+function collectValues() {
+  const vals = {};
+  document.querySelectorAll('[data-key]').forEach(el => {
+    const k = el.dataset.key;
+    const spec = SCHEMA_DATA.schema[k];
+    if (spec.type === 'bool') vals[k] = (el.value === 'true');
+    else if (spec.type === 'int') vals[k] = parseInt(el.value, 10);
+    else if (spec.type === 'float') vals[k] = parseFloat(el.value);
+    else vals[k] = el.value;
+  });
+  return vals;
+}
+
+async function applyAll(persist) {
+  const msg = document.getElementById('msg');
+  msg.className = '';
+  msg.textContent = 'Aplicando...';
+  const resp = await fetch('/api/apply', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({values: collectValues(), persist}),
+  });
+  const data = await resp.json();
+  if (!resp.ok || !data.ok) {
+    msg.className = 'err';
+    msg.textContent = 'Error: ' + JSON.stringify(data.errors || data.error);
+  } else {
+    msg.textContent = `Aplicado (${Object.keys(data.applied).length} params${data.persisted ? ', guardado en YAML' : ''}).`;
+  }
+}
+
+function loadPreset(name) {
+  CURRENT_VALUES = {...SCHEMA_DATA.presets[name]};
+  buildParamForm();
+  document.getElementById('msg').textContent = `Preset '${name}' cargado en el formulario (pulsa Aplicar en Vivo para enviar a ROS).`;
+}
+
+async function refreshConfig() {
+  const r = await fetch('/api/config');
+  const d = await r.json();
+  CURRENT_VALUES = d.values || {};
+  buildParamForm();
+}
+
+async function poll() {
+  try {
+    const r = await fetch('/api/status');
+    renderStatus(await r.json());
+  } catch (e) {}
+  setTimeout(poll, 250);
+}
+
+async function init() {
+  SCHEMA_DATA = await (await fetch('/api/schema')).json();
+  document.getElementById('meta').textContent = `Nodo: ${SCHEMA_DATA.target_node} | Tópico: ${SCHEMA_DATA.status_topic}`;
+  await refreshConfig();
+  poll();
+}
+init();
+</script>
+</body>
+</html>

@@ -46,6 +46,7 @@
 #include "locator.h"
 #include "robot_client.h"
 #include "ball_state_estimator.h"
+#include "goalkeeper/goalkeeper_manager.h"
 
 
 using namespace std;
@@ -79,6 +80,7 @@ public:
     // Communication 对象，里面包含通信相关的操作，主要是双机通信和裁判机通信
     std::shared_ptr<BrainCommunication> communication;
     std::unique_ptr<ball_state_estimator::BallStateEstimator> ballStateEstimator;
+    std::unique_ptr<goalkeeper::GoalkeeperManager> goalkeeper;
 
     // 构造函数，接受 nodeName 创建 ros2 结点
     Brain();

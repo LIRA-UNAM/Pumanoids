@@ -240,6 +240,11 @@ def test_single_robot_full_pipeline_via_external_bridge(
         assert st == 501
 
         # GetFrameTransform across head, hands, and feet (0..5) backed by live PumaSim poses
+        st, body = call_loco(2011, {"src": 0, "dst": 1})  # kBody -> kHead
+        assert st == 0
+        # Vision consumes a ground-referenced height; RPC retains the trunk-relative pose.
+        head_height_offset = received["head_pose"].position.z - json.loads(body)["position"]["z"]
+        assert 0.3 < head_height_offset < 0.85
         st, body = call_loco(2011, {"src": 0, "dst": 2})  # kBody -> kLeftHand
         assert st == 0 and json.loads(body)["position"]["y"] > 0.05
         st, body = call_loco(2011, {"src": 0, "dst": 4})  # kBody -> kLeftFoot

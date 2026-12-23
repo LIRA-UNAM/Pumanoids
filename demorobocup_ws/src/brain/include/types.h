@@ -212,6 +212,7 @@ struct TMStatus {
     int cmd = 0; // 最后一次发出的指令 
     int cmdId = 0; // 最后一次发出的指令 ID
     rclcpp::Time timeLastCom; // 最后一次通讯时间
+    rclcpp::Time timeLastDirectBallObs; // Local reconstructed timestamp of teammate direct ball detection
 };
 
 

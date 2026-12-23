@@ -401,4 +401,7 @@ uv run --no-project --python /usr/bin/python3 --with 'pytest>=7,<8' --with pyyam
 
 See [src/pumasim_booster_bridge/README.md](src/pumasim_booster_bridge/README.md)
 for the bridge responsibility split, topic/RPC mappings, camera QoS relay
-behavior, and load measurements.
+behavior, and load measurements. See [GOALKEEPER.md](GOALKEEPER.md) for the
+modular T1/K1 goalkeeper architecture, live web telemetry/tuning panel
+(`scripts/start_goalkeeper_web.sh`), parameter tuning guide, and reproducible
+validation suites.

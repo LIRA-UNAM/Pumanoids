@@ -46,15 +46,24 @@ int RobotClient::call(booster_interface::msg::BoosterApiReqMsg msg)
     req_header["api_id"] = msg.api_id;
     message.header = req_header.dump();
     message.body = msg.body;
+    if (brain && brain->goalkeeper) {
+        brain->goalkeeper->recordRpcRequest(uuid, msg.api_id);
+    }
     publisher->publish(message);
     return 0;
 }
 
 int RobotClient::moveHead(double pitch, double yaw)
 {
-    // 软限位
+    // 软限位 (respects per-robot T1/K1 yaw and pitch bounds)
     yaw = cap(yaw, brain->config->headYawLimitLeft, brain->config->headYawLimitRight);
-    pitch = max(pitch, brain->config->headPitchLimitUp);
+    if (brain->get_parameter("use_sim_time").as_bool() ||
+        brain->config->useMujocoLocalization ||
+        (brain->goalkeeper && brain->goalkeeper->isV2GoalkeeperActive())) {
+        pitch = cap(pitch, brain->config->headPitchLimitDown, brain->config->headPitchLimitUp);
+    } else {
+        pitch = max(pitch, brain->config->headPitchLimitUp);
+    }
 
 #ifdef BRAIN_ENABLE_RERUN
     brain->log->setTimeNow();
@@ -205,6 +214,10 @@ int RobotClient::setVelocity(double x, double y, double theta, bool applyMinX, b
     //                     .with_radii({0.05, 0.05, 0.02})
     //                     .with_draw_order(1.0));
 
+    const double reqX = x;
+    const double reqY = y;
+    const double reqTheta = theta;
+
     // 速度指令太小时, 给一个最小速度, 以防止不响应 TODO 转为参数化
     double minx = 0.3, miny = 0.3, mintheta = 0.3;
     if (applyMinX && fabs(x) < minx && fabs(x) > 1e-5)
@@ -213,7 +226,13 @@ int RobotClient::setVelocity(double x, double y, double theta, bool applyMinX, b
         y = y > 0 ? miny : -miny;
     if (applyMinTheta && fabs(theta) < mintheta && fabs(theta) > 1e-5)
         theta = theta > 0 ? mintheta : -mintheta;
-    x = cap(x, brain->config->vxLimit, -brain->config->vxLimit);
+    double vxLower = -brain->config->vxLimit;
+    if (brain->get_parameter("use_sim_time").as_bool() ||
+        brain->config->useMujocoLocalization ||
+        (brain->goalkeeper && brain->goalkeeper->isV2GoalkeeperActive())) {
+        vxLower = std::max(vxLower, brain->config->vxMin);
+    }
+    x = cap(x, brain->config->vxLimit, vxLower);
     y = cap(y, brain->config->vyLimit, -brain->config->vyLimit);
     theta = cap(theta, brain->config->vthetaLimit, -brain->config->vthetaLimit);
 
@@ -279,6 +298,9 @@ int RobotClient::setVelocity(double x, double y, double theta, bool applyMinX, b
     _vx = x; _vy = y; _vtheta = theta; // remember last command. 可以近似作为当前机器人的速度使用. 
     _lastCmdTime = brain->get_clock()->now();
     if (fabs(_vx) > 1e-3 || fabs(_vy) > 1e-3 || fabs(_vtheta) > 1e-3) _lastNonZeroCmdTime = brain->get_clock()->now();
+    if (brain && brain->goalkeeper) {
+        brain->goalkeeper->recordVelocityCommand({reqX, reqY, reqTheta}, {x, y, theta});
+    }
 #ifdef BRAIN_ENABLE_RERUN
     brain->log->log("RobotClient/setVelocity_out",
         rerun::TextLog(format("vx: %.2f  vy: %.2f  vtheta: %.2f", x, y, theta)));

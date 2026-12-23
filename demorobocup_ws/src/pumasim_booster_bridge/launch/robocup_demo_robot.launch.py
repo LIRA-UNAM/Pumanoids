@@ -110,6 +110,14 @@ def build_demo_remappings(
         ),
         ("/play_sound", _prefix(booster_namespace, "play_sound")),
         ("/speak", _prefix(booster_namespace, "speak")),
+        (
+            "/brain/goalkeeper/decision",
+            _prefix(booster_namespace, "brain/goalkeeper/decision"),
+        ),
+        (
+            "/brain/goalkeeper/status",
+            _prefix(booster_namespace, "brain/goalkeeper/status"),
+        ),
     ]
     if isolate_tf:
         tf_topic = _prefix(booster_namespace, "tf")

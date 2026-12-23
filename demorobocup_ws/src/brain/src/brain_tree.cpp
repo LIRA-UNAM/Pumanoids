@@ -3,6 +3,7 @@
 #include <memory> 
 #include "brain_tree.h"
 #include "brain.h"
+#include "goalkeeper/bt_helpers.h"
 #include "utils/kick_geometry.h"
 #include "utils/math.h"
 #include "utils/print.h"
@@ -206,6 +207,8 @@ void BrainTree::init()
     REGISTER_BUILDER(MoveToPoseOnField)
     REGISTER_BUILDER(GoBackInField)
     REGISTER_BUILDER(Analyze2)
+    REGISTER_BUILDER(GoalieDecide)
+    REGISTER_BUILDER(GoalkeeperBlockShot)
     REGISTER_BUILDER(GoalieIdleHome)
     REGISTER_BUILDER(DecideCheckBehind)
     REGISTER_BUILDER(WaveHand)
@@ -264,6 +267,9 @@ void BrainTree::initEntry()
 
     // 双机通讯相关
     setEntry<bool>("is_lead", true); // true 时代表自己为控球, false 时代表自己不控球, 而是给其它队员打配合.
+    setEntry<string>("goalkeeper_engine", "legacy");
+    setEntry<string>("goalkeeper_v2_mode", "attack");
+    setEntry<string>("goalie_kick_type", "default");
     setEntry<string>("goalie_mode", "guard_idle");
     setEntry<bool>("goalie_block_kick_active", false);
     setEntry<bool>("penalty_kick_active", false);
@@ -328,6 +334,9 @@ NodeStatus StepOnSpot::tick()
 
 NodeStatus CamTrackBall::tick()
 {
+    if (brain->goalkeeper && brain->goalkeeper->isV2GoalkeeperActive()) {
+        return goalkeeper::tickCameraTrackBall(brain);
+    }
     double pitch, yaw, ballX, ballY, deltaX, deltaY;
     const double pixToleranceX = brain->config->camPixX * 3 / 10.; // 球距离视野中心的像素差小于这个容差, 则认为在视野中心了.
     const double pixToleranceY = brain->config->camPixY * 3 / 10.;
@@ -469,6 +478,9 @@ CamFindBall::CamFindBall(const string &name, const NodeConfig &config, Brain *_b
 
 NodeStatus CamFindBall::tick()
 {
+    if (brain->goalkeeper && brain->goalkeeper->isV2GoalkeeperActive()) {
+        return goalkeeper::tickCameraFindBall(brain);
+    }
     if (brain->data->ballDetected)
     {
         return NodeStatus::SUCCESS;
@@ -554,6 +566,16 @@ NodeStatus Chase::tick()
     getInput("dist", dist);
     getInput("safe_dist", safeDist);
 
+    const bool goalieV2 = brain->goalkeeper && brain->goalkeeper->isV2GoalkeeperActive();
+    if (goalieV2) {
+        const auto &gcfg = brain->goalkeeper->config();
+        vxLimit = std::min(gcfg.chaseVxLimit, gcfg.robotVxMax);
+        vyLimit = std::min(gcfg.chaseVyLimit, gcfg.robotVyLimit);
+        vthetaLimit = std::min(gcfg.chaseVthetaLimit, gcfg.robotVthetaLimit);
+        dist = gcfg.chaseTargetDistance;
+        safeDist = gcfg.chaseSafeDistance;
+    }
+
     bool avoidObstacle = false;
     double oaSafeDist = 2.0;
     brain->get_parameter("obstacle_avoidance.avoid_during_chase", avoidObstacle);
@@ -594,6 +616,17 @@ NodeStatus Chase::tick()
         double tanTheta = theta_br + circleBackDir * acos(min(1.0, safeDist / max(ballRange, 1e-5)));
         target_f.x = ballPos.x + safeDist * cos(tanTheta);
         target_f.y = ballPos.y + safeDist * sin(tanTheta);
+    }
+
+    if (goalieV2 && brain->goalkeeper->config().chaseDefensiveClampEnabled) {
+        const auto &gcfg = brain->goalkeeper->config();
+        const auto clamped = goalkeeper::clampDefensiveChaseTarget(
+            {target_f.x, target_f.y},
+            brain->config->fieldDimensions,
+            gcfg.chaseMaxDepthFromGoalline,
+            gcfg.blockingLateralMargin);
+        target_f.x = clamped.x;
+        target_f.y = clamped.y;
     }
 
     target_r = brain->data->field2robot(target_f);
@@ -1064,6 +1097,9 @@ void GoToFreekickPosition::onHalted() {
 }
 
 NodeStatus GoToGoalBlockingPosition::tick() {
+    if (brain->goalkeeper && brain->goalkeeper->isV2GoalkeeperActive()) {
+        return goalkeeper::tickBlockingPosition(brain);
+    }
     auto log = [=](string msg) {
         // brain->log->setTimeNow();
         // brain->log->log("debug/GoToGoalBlockingPosition", rerun::TextLog(msg));
@@ -1395,6 +1431,16 @@ NodeStatus Adjust::tick()
     getInput("turn_first_threshold", turnFirstThreshold);
     string position;
     getInput("position", position);
+
+    if (brain->goalkeeper && brain->goalkeeper->isV2GoalkeeperActive()) {
+        const auto &gcfg = brain->goalkeeper->config();
+        turnThreshold = gcfg.adjustTurnThreshold;
+        turnFirstThreshold = gcfg.adjustTurnThreshold;
+        range = gcfg.adjustRange;
+        vxLimit = std::min(gcfg.adjustVxLimit, gcfg.robotVxMax);
+        vyLimit = std::min(gcfg.adjustVyLimit, gcfg.robotVyLimit);
+        vthetaLimit = std::min(gcfg.adjustVthetaLimit, gcfg.robotVthetaLimit);
+    }
 
     double vx = 0, vy = 0, vtheta = 0;
     double kickDir = (position == "defense") ?
@@ -2064,13 +2110,19 @@ NodeStatus Kick::onStart()
 
     // 初始化 Node
     _startTime = brain->get_clock()->now();
-    if (brain->config->enableStableKick && brain->threatLevel() < 0.5) _state = "stablize"; // false  开启后, 在 kick 时, 如风险较低, 则稳定一下再出脚.
+    const bool goalieV2 = brain->goalkeeper && brain->goalkeeper->isV2GoalkeeperActive();
+    const bool enableStabilize = goalieV2
+        ? brain->goalkeeper->config().kickDefaultEnableStabilize
+        : (brain->config->enableStableKick && brain->threatLevel() < 0.5);
+    if (enableStabilize) _state = "stablize";
     else _state = "kick";
      
     // 发布运动指令
     if (_state == "kick") {
         double angle = brain->data->ball.yawToRobot;
-        double speed = getInput<double>("speed_limit").value();
+        double speed = goalieV2
+            ? std::min(brain->goalkeeper->config().kickDefaultSpeedLimit, brain->goalkeeper->config().robotVxMax)
+            : getInput<double>("speed_limit").value();
         bool softKickoff = true;
         double softKickoffSpeed = 0.3;
         brain->get_parameter("strategy.soft_kickoff", softKickoff);
@@ -2097,6 +2149,7 @@ NodeStatus Kick::onRunning()
         (void)msg;
 #endif
     };
+    const bool goalieV2 = brain->goalkeeper && brain->goalkeeper->isV2GoalkeeperActive();
     bool enableAbort;
     brain->get_parameter("strategy.abort_kick_when_ball_moved", enableAbort);
     auto ballRange = brain->data->ball.range;
@@ -2104,6 +2157,12 @@ NodeStatus Kick::onRunning()
     brain->get_parameter("strategy.abort_kick_ball_move_threshold", MOVE_RANGE_THRESHOLD);
     double KICK_RANGE = 1.0;
     brain->get_parameter("strategy.kick_range", KICK_RANGE);
+    if (goalieV2) {
+        const auto &gcfg = brain->goalkeeper->config();
+        enableAbort = gcfg.kickDefaultAbortWhenBallMoved;
+        MOVE_RANGE_THRESHOLD = gcfg.kickDefaultBallMoveThreshold;
+        KICK_RANGE = gcfg.kickDefaultExitRange;
+    }
 
     const double BALL_LOST_THRESHOLD = 1000;  // ms
     if (ballRange > KICK_RANGE){
@@ -2155,9 +2214,13 @@ NodeStatus Kick::onRunning()
             }
         return NodeStatus::RUNNING;
     } else if (_state == "kick") {
-        double msecs = getInput<double>("min_msec_kick").value();
-        double speed = getInput<double>("speed_limit").value();
-        msecs = msecs + brain->data->ball.range / speed * 1000;
+        double msecs = goalieV2
+            ? brain->goalkeeper->config().kickDefaultMinMsec
+            : getInput<double>("min_msec_kick").value();
+        double speed = goalieV2
+            ? std::min(brain->goalkeeper->config().kickDefaultSpeedLimit, brain->goalkeeper->config().robotVxMax)
+            : getInput<double>("speed_limit").value();
+        msecs = msecs + brain->data->ball.range / std::max(0.1, speed) * 1000;
         if (brain->msecsSince(_startTime) > msecs) { // 完成踢球动作
             brain->client->setVelocity(0, 0, 0);
             return NodeStatus::SUCCESS;
@@ -2165,10 +2228,12 @@ NodeStatus Kick::onRunning()
         // else
         if (brain->data->ballDetected) { // 如果还能看见球, 则修正方向
             double angle = brain->data->ball.yawToRobot;
-            double speed = getInput<double>("speed_limit").value();
+            double targetSpeed = goalieV2
+                ? std::min(brain->goalkeeper->config().kickDefaultSpeedLimit, brain->goalkeeper->config().robotVxMax)
+                : getInput<double>("speed_limit").value();
             _speed += 0.08;
-            speed = min(speed, _speed);
-            brain->client->crabWalk(angle, speed);
+            targetSpeed = min(targetSpeed, _speed);
+            brain->client->crabWalk(angle, targetSpeed);
         }
 
         return NodeStatus::RUNNING;
@@ -2189,6 +2254,10 @@ rclcpp::Time RLVisionKick::_lastExitTime = rclcpp::Time(0, 0, RCL_ROS_TIME);
 
 NodeStatus RLVisionKick::onStart()
 {
+    if (brain->goalkeeper && brain->goalkeeper->isV2GoalkeeperActive() &&
+        !brain->goalkeeper->state().skills.visualKickAvailable) {
+        return NodeStatus::SUCCESS;
+    }
     const string goalieMode = brain->tree->getEntry<string>("goalie_mode");
     const bool goalieKick = goalieMode == "block_kick" ||
         goalieMode == "intercept_kick" ||
@@ -4394,6 +4463,10 @@ NodeStatus MoveToPoseOnField::tick()
 
 NodeStatus GoToReadyPosition::tick()
 {
+    if (brain->goalkeeper && brain->goalkeeper->isV2GoalkeeperActive() &&
+        brain->tree->getEntry<string>("gc_game_state") != "READY") {
+        return goalkeeper::tickReadyPosition(brain);
+    }
     auto log = [=](string msg) {
         // brain->log->setTimeNow();
         // brain->log->log("debug/GoToReadyPosition", rerun::TextLog(msg));

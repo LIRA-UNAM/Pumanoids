@@ -95,6 +95,10 @@ ament_export_dependencies(rosidl_default_runtime)
 
 # source files
 file(GLOB SOURCE_FILES src/*.cpp)
+list(APPEND SOURCE_FILES
+  src/goalkeeper/goalkeeper_manager.cpp
+  src/goalkeeper/goalkeeper_bt_nodes.cpp
+)
 add_executable(brain_node ${SOURCE_FILES})
 
 # otherwise connot find msg in same pkg 
@@ -155,6 +159,13 @@ if(BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_features(test_kick_geometry PRIVATE cxx_std_17)
   add_test(NAME test_kick_geometry COMMAND test_kick_geometry)
+
+  add_executable(test_goalkeeper_policies test/test_goalkeeper_policies.cpp)
+  target_include_directories(test_goalkeeper_policies PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  ament_target_dependencies(test_goalkeeper_policies rclcpp)
+  target_compile_features(test_goalkeeper_policies PRIVATE cxx_std_17)
+  add_test(NAME test_goalkeeper_policies COMMAND test_goalkeeper_policies)
 endif()
 
 ament_package()

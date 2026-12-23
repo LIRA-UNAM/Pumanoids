@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <string>
 #include <cstdint>
 #include <mutex>
@@ -140,6 +141,28 @@ public:
 
     // 双机配合, tm: teammate
     TMStatus tmStatus[HL_MAX_NUM_PLAYERS]{}; // 队友间通讯传达的状态, 数组的 idx 为 player_id - 1;
+    mutable std::mutex tmCommMutex; // Protects tmStatus / tmCmd* / tmIP / send* across RX/TX and Brain::tick()
+
+    inline std::array<TMStatus, HL_MAX_NUM_PLAYERS> snapshotTeamStatuses() const {
+        std::lock_guard<std::mutex> lock(tmCommMutex);
+        std::array<TMStatus, HL_MAX_NUM_PLAYERS> out{};
+        for (int i = 0; i < HL_MAX_NUM_PLAYERS; ++i) out[i] = tmStatus[i];
+        return out;
+    }
+
+    inline void setTeamStatus(int idx, const TMStatus &status) {
+        if (idx < 0 || idx >= HL_MAX_NUM_PLAYERS) return;
+        std::lock_guard<std::mutex> lock(tmCommMutex);
+        tmStatus[idx] = status;
+    }
+
+    inline void markTeamOffline(int idx) {
+        if (idx < 0 || idx >= HL_MAX_NUM_PLAYERS) return;
+        std::lock_guard<std::mutex> lock(tmCommMutex);
+        tmStatus[idx].isAlive = false;
+        tmStatus[idx].isLead = false;
+        tmStatus[idx].isInVisualKick = false;
+    }
     int tmCmdId = 0; // 全队最新的 cmdId, 每个队员发布新指令时, 此值都加 1;
     rclcpp::Time tmLastCmdChangeTime; // 最后一次收到或发送新指令的时间
     int tmMyCmd = 0; // 我最后发出的指令;

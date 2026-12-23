@@ -1,6 +1,6 @@
 # Booster RoboCup Demo
 
-For simulation with PumaSim, see [SIMULATION.md](SIMULATION.md) for [one-step installation](SIMULATION.md#1-install-once), [two-terminal startup (PumaSim + Pumanoids)](SIMULATION.md#2-terminal-1-pumasim), [scenarios and verification](SIMULATION.md#4-choose-scenario-and-verify), and [Rerun](SIMULATION.md#5-use-rerun).
+For simulation with PumaSim, see [SIMULATION.md](SIMULATION.md) for [one-step installation](SIMULATION.md#1-install-once), [two-terminal startup (PumaSim + Pumanoids)](SIMULATION.md#2-terminal-1-pumasim), [scenarios and verification](SIMULATION.md#4-choose-scenario-and-verify), and [Rerun](SIMULATION.md#5-use-rerun). For the modular T1/K1 goalkeeper architecture, live telemetry panel, parameter reference, and PumaSim validation suite, see [GOALKEEPER.md](GOALKEEPER.md).
 
 ## NOTICE
 This branch supports T1 and K1. The branch supporting T2 is [support_T2](https://github.com/BoosterRobotics/robocup_demo/tree/sandbox/support_T2).

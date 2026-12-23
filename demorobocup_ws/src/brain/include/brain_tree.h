@@ -113,6 +113,36 @@ private:
     rclcpp::Time _interceptKickCloseStartTime;
 };
 
+// Modular goalkeeper v2 decision node (T2-adapted for T1 & K1).
+class GoalieDecide : public SyncActionNode
+{
+public:
+    GoalieDecide(const string &name, const NodeConfig &config, Brain *_brain)
+        : SyncActionNode(name, config), brain(_brain) {}
+    static PortsList providedPorts() {
+        return {
+            InputPort<double>("chase_threshold", 1.1, "Range threshold to enter chase"),
+            InputPort<string>("decision_in", "", "Previous decision"),
+            OutputPort<string>("decision_out"),
+        };
+    }
+    NodeStatus tick() override;
+private:
+    Brain *brain;
+};
+
+// Modular goalkeeper v2 lateral/forward shot blocker.
+class GoalkeeperBlockShot : public SyncActionNode
+{
+public:
+    GoalkeeperBlockShot(const string &name, const NodeConfig &config, Brain *_brain)
+        : SyncActionNode(name, config), brain(_brain) {}
+    static PortsList providedPorts() { return {}; }
+    NodeStatus tick() override;
+private:
+    Brain *brain;
+};
+
 // 未见球时回到门线前固定锚点。
 class GoalieIdleHome : public SyncActionNode
 {

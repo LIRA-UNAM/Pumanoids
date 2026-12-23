@@ -4,9 +4,9 @@
    <BehaviorTree ID="GoalKeeperPenaltyKick">
       <ReactiveSequence>
          <SubTree ID="CamFindAndTrackBall" _autoremap="true" />
-         <CamScanField _while="!ball_location_known" />
+         <CamScanField _while="goalkeeper_engine == 'legacy' &amp;&amp; !ball_location_known" />
          <SetVelocity _while="!ball_location_known" />
-         <CamScanField _while="ball_location_known" />
+         <CamScanField _while="goalkeeper_engine == 'legacy' &amp;&amp; ball_location_known" />
          <GoToGoalBlockingPosition
             _while="ball_location_known"
             dist_to_goalline="{penalty_kick_goalie_dist_to_goalline}"

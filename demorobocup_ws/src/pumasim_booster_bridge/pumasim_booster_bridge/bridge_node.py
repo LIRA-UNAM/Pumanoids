@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from typing import Any
 
 import rclpy
@@ -79,6 +80,7 @@ class _RobotBridgeEndpoint:
         self._last_odom_stamp_ns: int | None = None
         self._low_state_msg: LowState | None = None
         self._has_team_odom: bool = False
+        self._base_height_z: float | None = None
 
         sensor_best_effort = QoSProfile(
             history=QoSHistoryPolicy.KEEP_LAST,
@@ -346,6 +348,8 @@ class _RobotBridgeEndpoint:
     def _publish_gt_localization(self, msg: Odometry) -> None:
         pos = msg.pose.pose.position
         ori = msg.pose.pose.orientation
+        if math.isfinite(pos.z) and pos.z >= 0.0:
+            self._base_height_z = float(pos.z)
         sample = ground_truth_odom_to_localization(
             pos.x, pos.y, ori.x, ori.y, ori.z, ori.w
         )
@@ -371,7 +375,13 @@ class _RobotBridgeEndpoint:
         if frame_id == FRAME_HEAD:
             self._head_pose_msg.position.x = float(pos.x)
             self._head_pose_msg.position.y = float(pos.y)
-            self._head_pose_msg.position.z = float(pos.z)
+            # Booster /head_pose is ground-referenced (base_footprint z=0 on turf),
+            # whereas PumaSim's head_pose is relative to Trunk. Adding Trunk height
+            # makes vision_node ground-plane projections match true metric distances.
+            base_height = self._base_height_z
+            if base_height is None:
+                base_height = 0.5125 if self._core.robot_type == "k1" else 0.665
+            self._head_pose_msg.position.z = float(pos.z) + base_height
             self._head_pose_msg.orientation.x = float(ori.x)
             self._head_pose_msg.orientation.y = float(ori.y)
             self._head_pose_msg.orientation.z = float(ori.z)

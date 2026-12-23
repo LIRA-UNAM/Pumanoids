@@ -229,6 +229,7 @@ void BrainCommunication::broadcastTeamCommunication()
             cout << RED_CODE << format("team broadcast failed: %s", strerror(errno)) << RESET_CODE << endl;
         else
         {
+            std::lock_guard<std::mutex> lock(brain->data->tmCommMutex);
             brain->data->sendId = msg.communicationId;
             brain->data->sendTime = brain->get_clock()->now();
         }
@@ -333,12 +334,16 @@ void BrainCommunication::spinTeamCommunicationReceiver()
 
         if (msg.teamId != brain->config->teamId)
             continue;
-        brain->data->tmIP = inet_ntoa(addr.sin_addr);
-        if (msg.playerId == brain->config->playerId)
+        const auto rxNow = brain->get_clock()->now();
         {
-            brain->data->sendId = msg.communicationId;
-            brain->data->sendTime = brain->get_clock()->now();
-            continue;
+            std::lock_guard<std::mutex> lock(brain->data->tmCommMutex);
+            brain->data->tmIP = inet_ntoa(addr.sin_addr);
+            if (msg.playerId == brain->config->playerId)
+            {
+                brain->data->sendId = msg.communicationId;
+                brain->data->sendTime = rxNow;
+                continue;
+            }
         }
 
         const int tmIdx = msg.playerId - 1;
@@ -346,29 +351,36 @@ void BrainCommunication::spinTeamCommunicationReceiver()
             continue;
         log(format("TMID: %d, alive: %d, lead: %d, cost: %.1f, CmdId: %d, Cmd: %d",
                     msg.playerId, msg.isAlive, msg.isLead, msg.cost, msg.cmdId, msg.cmd));
-        TMStatus &tmStatus = brain->data->tmStatus[tmIdx];
-        tmStatus.role = msg.playerRole == 1 ? "striker" : "goal_keeper";
-        tmStatus.isAlive = msg.isAlive;
-        tmStatus.ballDetected = msg.ballDetected;
-        tmStatus.ballLocationKnown = msg.ballLocationKnown;
-        tmStatus.ballConfidence = msg.ballConfidence;
-        tmStatus.ballRange = msg.ballRange;
-        tmStatus.cost = msg.cost;
-        tmStatus.isLead = msg.isLead;
-        tmStatus.isInVisualKick = msg.isInVisualKick;
-        tmStatus.ballPosToField = msg.ballPosToField;
-        tmStatus.robotPoseToField = msg.robotPoseToField;
-        tmStatus.kickDir = msg.kickDir;
-        tmStatus.thetaRb = msg.thetaRb;
-        tmStatus.timeLastCom = brain->get_clock()->now();
-        tmStatus.cmd = msg.cmd;
-        tmStatus.cmdId = msg.cmdId;
-        if (msg.cmdId > brain->data->tmCmdId)
         {
-            brain->data->tmCmdId = msg.cmdId;
-            brain->data->tmReceivedCmd = msg.cmd;
-            brain->data->tmLastCmdChangeTime = brain->get_clock()->now();
-            log(format("Received new command from teammate %d: %d", msg.playerId, msg.cmd));
+            std::lock_guard<std::mutex> lock(brain->data->tmCommMutex);
+            TMStatus &tmStatus = brain->data->tmStatus[tmIdx];
+            tmStatus.role = msg.playerRole == 1 ? "striker" : "goal_keeper";
+            tmStatus.isAlive = msg.isAlive;
+            tmStatus.ballDetected = msg.ballDetected;
+            tmStatus.ballLocationKnown = msg.ballLocationKnown;
+            tmStatus.ballConfidence = msg.ballConfidence;
+            tmStatus.ballRange = msg.ballRange;
+            tmStatus.cost = msg.cost;
+            tmStatus.isLead = msg.isLead;
+            tmStatus.isInVisualKick = msg.isInVisualKick;
+            tmStatus.ballPosToField = msg.ballPosToField;
+            tmStatus.robotPoseToField = msg.robotPoseToField;
+            tmStatus.kickDir = msg.kickDir;
+            tmStatus.thetaRb = msg.thetaRb;
+            tmStatus.timeLastCom = rxNow;
+            if (msg.ballDetected)
+            {
+                tmStatus.timeLastDirectBallObs = rxNow;
+            }
+            tmStatus.cmd = msg.cmd;
+            tmStatus.cmdId = msg.cmdId;
+            if (msg.cmdId > brain->data->tmCmdId)
+            {
+                brain->data->tmCmdId = msg.cmdId;
+                brain->data->tmReceivedCmd = msg.cmd;
+                brain->data->tmLastCmdChangeTime = rxNow;
+                log(format("Received new command from teammate %d: %d", msg.playerId, msg.cmd));
+            }
         }
     }
 }

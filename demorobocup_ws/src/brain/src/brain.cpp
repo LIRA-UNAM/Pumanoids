@@ -263,6 +263,9 @@ Brain::Brain() : rclcpp::Node("brain_node")
     declare_parameter<string>("recovery.get_up_version", "kV1");
 
     declare_parameter<string>("RLVisionKick.visual_kick_version", "kV2");
+
+    goalkeeper = std::make_unique<goalkeeper::GoalkeeperManager>(this);
+    goalkeeper->declareParameters();
 }
 
 Brain::~Brain()
@@ -348,6 +351,9 @@ void Brain::init()
     pubSpeak = create_publisher<std_msgs::msg::String>("/speak", 10);
     pubKickBall = create_publisher<brain::msg::Kick>("/kick_ball", 10);
     setupLowFrequencyDiagnostics();
+    if (goalkeeper) {
+        goalkeeper->init();
+    }
 }
 
 void Brain::loadConfig()
@@ -472,11 +478,21 @@ void Brain::tick()
     playSoundForFun();
     updateLogFile();
     
+    if (goalkeeper) {
+        goalkeeper->refreshConfig();
+    }
     updateMemory();
+    if (goalkeeper) {
+        goalkeeper->updatePrediction();
+    }
     handleSpecialStates();
     handleCooperation();
 
     tree->tick();
+    if (goalkeeper) {
+        goalkeeper->updateReactionDiagnostics();
+        goalkeeper->publishTelemetryIfDue();
+    }
     // 行为树先写入守门员拦截目标，本帧立即发布给运控。
     pubKickMsg();
     if (lowFrequencyStatusEnable_) {
@@ -683,6 +699,7 @@ int Brain::selectGoaliePlayerId(bool *communicationHealthy,
         }
     };
 
+    const auto tmSnap = data->snapshotTeamStatuses();
     for (int i = 0; i < playerCount; ++i) {
         if (data->penalty[i] != PENALTY_NONE) continue;
         ++eligibleCount;
@@ -693,7 +710,7 @@ int Brain::selectGoaliePlayerId(bool *communicationHealthy,
             }
             continue;
         }
-        const auto &tm = data->tmStatus[i];
+        const auto &tm = tmSnap[i];
         const double ageMs = tm.timeLastCom.nanoseconds() > 0
             ? msecsSince(tm.timeLastCom)
             : std::numeric_limits<double>::infinity();
@@ -762,6 +779,7 @@ void Brain::handleCooperation() {
     log_(format("ImAlive: %d, myCost: %.1f", data->tmImAlive, data->tmMyCost));
 
     
+    auto tmSnap = data->snapshotTeamStatuses();
     int gcAliveCount = 0; 
     for (int i = 0; i < numOfPlayers; i++)
     {
@@ -771,7 +789,7 @@ void Brain::handleCooperation() {
             int tmId = i + 1;
             if (tmId == config->playerId) continue;
 
-            auto tmStatus = data->tmStatus[i];
+            auto tmStatus = tmSnap[i];
             log->setTimeNow();
             auto color = 0x00FFFFFF;
             if (!tmStatus.isAlive) color = 0x006666FF;
@@ -794,21 +812,22 @@ void Brain::handleCooperation() {
 
         if (
             data->penalty[i] != PENALTY_NONE 
-            || msecsSince(data->tmStatus[i].timeLastCom) > COM_TIMEOUT 
+            || msecsSince(tmSnap[i].timeLastCom) > COM_TIMEOUT
         ) {
-            data->tmStatus[i].isAlive = false;
-            data->tmStatus[i].isLead = false;
-            data->tmStatus[i].isInVisualKick = false;
+            data->markTeamOffline(i);
+            tmSnap[i].isAlive = false;
+            tmSnap[i].isLead = false;
+            tmSnap[i].isInVisualKick = false;
         }
         
-        if (data->tmStatus[i].isAlive) {
+        if (tmSnap[i].isAlive) {
             aliveTmIdxs.push_back(i);
             log->setTimeNow();
 #ifdef BRAIN_ENABLE_RERUN
-            log->log(format("debug/tm_cost_scalar_%d", i + 1), rerun::Scalar(data->tmStatus[i].cost));
+            log->log(format("debug/tm_cost_scalar_%d", i + 1), rerun::Scalar(tmSnap[i].cost));
 #endif
 #ifdef BRAIN_ENABLE_RERUN
-            log->log(format("debug/tm_lead_scalar_%d", i + 1), rerun::Scalar(data->tmStatus[i].isLead));
+            log->log(format("debug/tm_lead_scalar_%d", i + 1), rerun::Scalar(tmSnap[i].isLead));
 #endif
         }
     }
@@ -818,47 +837,76 @@ void Brain::handleCooperation() {
     log_(format("Self: cost: %.1f, isLead: %d", data->tmMyCost, data->tmImLead));
 
 
+    bool handledByGoalkeeperV2 = false;
+    if (goalkeeper && goalkeeper->isV2GoalkeeperActive()) {
+        std::vector<goalkeeper::TeammateBallCandidate> tmCandidates;
+        tmCandidates.reserve(aliveTmIdxs.size());
+        for (int idx : aliveTmIdxs) {
+            const auto &st = tmSnap[idx];
+            goalkeeper::TeammateBallCandidate c{};
+            c.playerId = idx + 1;
+            c.isAlive = st.isAlive;
+            c.ballDetected = st.ballDetected;
+            c.ballLocationKnown = st.ballLocationKnown;
+            c.ballConfidence = st.ballConfidence;
+            c.ballRange = st.ballRange;
+            c.ballPosToField = st.ballPosToField;
+            if (st.ballDetected) {
+                c.observationAgeMsec = msecsSince(st.timeLastCom);
+            } else if (st.ballLocationKnown && st.timeLastDirectBallObs.nanoseconds() > 0) {
+                c.observationAgeMsec = msecsSince(st.timeLastDirectBallObs);
+            } else {
+                c.observationAgeMsec = std::numeric_limits<double>::infinity();
+            }
+            tmCandidates.push_back(c);
+        }
+        handledByGoalkeeperV2 = goalkeeper->selectTeammateBall(
+            tmCandidates, static_cast<int>(aliveTmIdxs.size()), config->enableCom);
+    }
+
     static rclcpp::Time lastTmBallPosTime = get_clock()->now();
     const double TM_BALL_TIMEOUT = 1000.; 
     const double RANGE_THRESHOLD = config->tmBallDistThreshold; 
     int trustedTMIdx = -1;
     double minRange = 1e6;
-    log_(format("Find ball info among %d alive TMs", aliveTmIdxs.size()));
-    for (int i = 0; i < aliveTmIdxs.size(); i++) {
-        auto status = data->tmStatus[aliveTmIdxs[i]];
-        log_(format("TM %d, ballDetected: %d, ballRange: %.1f", i + 1, status.ballDetected, status.ballRange));
-        if (status.ballDetected && status.ballRange < minRange) {
-            log_(format("tm ball range(%.1f) < minRange(%.1f)", status.ballRange, minRange));
-            double dist = norm(status.ballPosToField.x - data->robotPoseToField.x, status.ballPosToField.y - data->robotPoseToField.y);
-            if (dist > RANGE_THRESHOLD) {
-                log_(format("tm ball dist to me(%.1f) > threshold(%.1f), TM %d can be trusted", dist, RANGE_THRESHOLD, i+ 1));
-                minRange = status.ballRange;
-                trustedTMIdx = aliveTmIdxs[i];
-            }  else {
-                log_(format("tm ball dist to me(%.1f) < threshold(%.1f), TM %d can NOT be trusted", dist, RANGE_THRESHOLD, i+ 1));
+    if (!handledByGoalkeeperV2) {
+        log_(format("Find ball info among %d alive TMs", aliveTmIdxs.size()));
+        for (int i = 0; i < aliveTmIdxs.size(); i++) {
+            auto status = tmSnap[aliveTmIdxs[i]];
+            log_(format("TM %d, ballDetected: %d, ballRange: %.1f", i + 1, status.ballDetected, status.ballRange));
+            if (status.ballDetected && status.ballRange < minRange) {
+                log_(format("tm ball range(%.1f) < minRange(%.1f)", status.ballRange, minRange));
+                double dist = norm(status.ballPosToField.x - data->robotPoseToField.x, status.ballPosToField.y - data->robotPoseToField.y);
+                if (dist > RANGE_THRESHOLD) {
+                    log_(format("tm ball dist to me(%.1f) > threshold(%.1f), TM %d can be trusted", dist, RANGE_THRESHOLD, i+ 1));
+                    minRange = status.ballRange;
+                    trustedTMIdx = aliveTmIdxs[i];
+                }  else {
+                    log_(format("tm ball dist to me(%.1f) < threshold(%.1f), TM %d can NOT be trusted", dist, RANGE_THRESHOLD, i+ 1));
+                }
             }
         }
-    }
-    if (trustedTMIdx >= 0) {   
-        log_(format("Reliable tm ball found. PlayerID = %d", trustedTMIdx + 1));
-        data->tmBall.posToField = data->tmStatus[trustedTMIdx].ballPosToField;
-        updateRelativePos(data->tmBall);
+        if (trustedTMIdx >= 0) {
+            log_(format("Reliable tm ball found. PlayerID = %d", trustedTMIdx + 1));
+            data->tmBall.posToField = tmSnap[trustedTMIdx].ballPosToField;
+            updateRelativePos(data->tmBall);
 
-        tree->setEntry<bool>("tm_ball_pos_reliable", true);
-        lastTmBallPosTime = get_clock()->now();
-        if (!tree->getEntry<bool>("ball_location_known")) {
-            log_("update ball.posToField");
-            data->ball.posToField = data->tmBall.posToField;
-            updateRelativePos(data->ball);
-            data->robotBallAngleToField = atan2(
-                data->ball.posToField.y - data->robotPoseToField.y,
-                data->ball.posToField.x - data->robotPoseToField.x);
-        }
-    } else {
-        log_("TM reported NO BALL or can not be trusted");
-        if (msecsSince(lastTmBallPosTime) > TM_BALL_TIMEOUT) {
-            log_("TM ball timeout reached");
-            tree->setEntry<bool>("tm_ball_pos_reliable", false);
+            tree->setEntry<bool>("tm_ball_pos_reliable", true);
+            lastTmBallPosTime = get_clock()->now();
+            if (!tree->getEntry<bool>("ball_location_known")) {
+                log_("update ball.posToField");
+                data->ball.posToField = data->tmBall.posToField;
+                updateRelativePos(data->ball);
+                data->robotBallAngleToField = atan2(
+                    data->ball.posToField.y - data->robotPoseToField.y,
+                    data->ball.posToField.x - data->robotPoseToField.x);
+            }
+        } else {
+            log_("TM reported NO BALL or can not be trusted");
+            if (msecsSince(lastTmBallPosTime) > TM_BALL_TIMEOUT) {
+                log_("TM ball timeout reached");
+                tree->setEntry<bool>("tm_ball_pos_reliable", false);
+            }
         }
     }
 
@@ -868,7 +916,7 @@ void Brain::handleCooperation() {
     static rclcpp::Time directedGoalieUntil;
     bool teamVisualKickActive = data->tmImInVisualKick;
     for (int tmIdx : aliveTmIdxs) {
-        teamVisualKickActive = teamVisualKickActive || data->tmStatus[tmIdx].isInVisualKick;
+        teamVisualKickActive = teamVisualKickActive || tmSnap[tmIdx].isInVisualKick;
     }
     if (directedGoalieId > 0 && teamVisualKickActive) {
         directedGoalieUntil = get_clock()->now() +
@@ -911,7 +959,7 @@ void Brain::handleCooperation() {
     int myStrikerIDRank = 0;
     const bool selfIsStriker = tree->getEntry<string>("player_role") == "striker";
     for (int tmIdx : aliveTmIdxs) {
-        const auto &tm = data->tmStatus[tmIdx];
+        const auto &tm = tmSnap[tmIdx];
         const bool teammateRanksAhead =
             tm.cost < data->tmMyCost - COST_TIE_EPS ||
             (std::fabs(tm.cost - data->tmMyCost) <= COST_TIE_EPS && tmIdx + 1 < selfId);
@@ -956,7 +1004,7 @@ void Brain::handleCooperation() {
         ownerCandidates.push_back({selfId, data->tmMyCost, data->tmImInVisualKick});
     }
     for (int tmIdx : aliveTmIdxs) {
-        const auto &tm = data->tmStatus[tmIdx];
+        const auto &tm = tmSnap[tmIdx];
         const bool teammateGoalieClaimsBall =
             tm.role == "goal_keeper" &&
             (tm.isInVisualKick ||
@@ -995,8 +1043,9 @@ void Brain::handleCooperation() {
         data->kickoffStrikerGroupRank, myStrikerIDRank));
 
 
-    const bool goalieAttackHandoffEnabled = get_parameter(
-        "strategy.cooperation.goalie_attack_handoff").as_bool();
+    const bool goalieAttackHandoffEnabled =
+        get_parameter("strategy.cooperation.goalie_attack_handoff").as_bool() &&
+        !(goalkeeper && goalkeeper->isV2GoalkeeperActive());
     if (
         goalieAttackHandoffEnabled &&
         data->tmImAlive 
@@ -1015,7 +1064,7 @@ void Brain::handleCooperation() {
         double myDist = distToGoal(data->robotPoseToField);
         for (int i = 0; i < aliveTmIdxs.size(); i++) {
             int tmIdx = aliveTmIdxs[i];
-            auto tmPose = data->tmStatus[tmIdx].robotPoseToField;
+            auto tmPose = tmSnap[tmIdx].robotPoseToField;
             if (!std::isfinite(tmPose.x) || !std::isfinite(tmPose.y)) continue;
             double dist = distToGoal(tmPose);
             if (dist < minDist) {
@@ -1038,7 +1087,12 @@ void Brain::handleCooperation() {
     }
 
 
-    auto cmd = data->tmReceivedCmd;
+    int cmd = 0;
+    {
+        std::lock_guard<std::mutex> lock(data->tmCommMutex);
+        cmd = data->tmReceivedCmd;
+        data->tmReceivedCmd = 0;
+    }
     if (cmd != 0) {
         log_(format("received cmd %d from teammate", cmd));
         if (cmd == 100) { // 队友要控球
@@ -1060,8 +1114,6 @@ void Brain::handleCooperation() {
         } else {
             log_(format("unknown cmd %d from teammate", cmd));
         }
-
-        data->tmReceivedCmd = 0; 
     }
 
     tree->setEntry<bool>("is_lead", data->tmImLead);
@@ -1109,6 +1161,9 @@ void Brain::updateObstacleMemory() {
 
 void Brain::updateBallMemory()
 {
+    if (goalkeeper && goalkeeper->updateBallMemory()) {
+        return;
+    }
 
     double secs = msecsSince(data->ball.timePoint) / 1000;
     
@@ -2488,6 +2543,9 @@ void Brain::odometerCallback(const booster_interface::msg::Odometer &msg)
     data->robotPoseToOdom.y = msg.y * config->robotOdomFactor;
     data->robotPoseToOdom.theta = msg.theta;
     storeRobotPoseToOdomSample(callbackTime, data->robotPoseToOdom);
+    if (goalkeeper) {
+        goalkeeper->updateOdomVelocity(data->robotPoseToOdom, callbackTime);
+    }
 
     if (config->useMujocoLocalization && mujocoLocalizationReceived_) {
         // La pose en campo proviene directamente de MuJoCo; mantener odomToField coherente
@@ -2707,6 +2765,9 @@ void Brain::recoveryStateCallback(const booster_interface::msg::RawBytesMsg &msg
         this->data->recoveryState = recoveryStateMap[static_cast<int>(recoveryState.state)];
         this->data->isRecoveryAvailable = static_cast<bool>(recoveryState.is_recovery_available);
         this->data->currentRobotModeIndex = static_cast<int>(recoveryState.current_planner_index);
+        if (goalkeeper) {
+            goalkeeper->updateRecoveryAvailability(this->data->isRecoveryAvailable);
+        }
 
         const bool wasRecovering = isTrueFallRecoveryState(previousState);
         const bool isRecovering = isTrueFallRecoveryState(this->data->recoveryState);
@@ -3000,8 +3061,15 @@ vector<GameObject> Brain::getGameObjects(const vision_interface::msg::Detections
         // } // 注意，z 值没有用到
 
         // 不用深度测距, 直接用投影距离
-        gObj.posToRobot.x = obj.position_projection[0];
-        gObj.posToRobot.y = obj.position_projection[1];
+        if (obj.position_projection.size() >= 2) {
+            gObj.posToRobot.x = obj.position_projection[0];
+            gObj.posToRobot.y = obj.position_projection[1];
+        } else if (obj.position.size() >= 2) {
+            gObj.posToRobot.x = obj.position[0];
+            gObj.posToRobot.y = obj.position[1];
+        } else {
+            continue;
+        }
 
         // 计算角度
         gObj.range = norm(gObj.posToRobot.x, gObj.posToRobot.y);
@@ -3023,6 +3091,9 @@ vector<GameObject> Brain::getGameObjects(const vision_interface::msg::Detections
 
 void Brain::detectProcessBalls(const vector<GameObject> &ballObjs)
 {
+    if (goalkeeper && goalkeeper->processBallDetections(ballObjs)) {
+        return;
+    }
     static rclcpp::Time lastSeenRealBallTime;
     double bestConfidence = 0;
     int indexRealBall = -1;  // 认为哪一个球是真的, -1 表示没有检测到球
@@ -3260,6 +3331,9 @@ void Brain::detectProcessRobots(const vector<GameObject> &robotObjs) {
 
 
 void Brain::detectProcessVisionBox(const vision_interface::msg::Detections &msg) {    
+    if (msg.corner_pos.size() < 8) {
+        return;
+    }
     // auto detection_time_stamp = msg.header.stamp;
     // rclcpp::Time timePoint(detection_time_stamp.sec, detection_time_stamp.nanosec);
     auto timePoint = timePointFromHeader(msg.header);
