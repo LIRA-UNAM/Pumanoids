@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <map>
 #include <string>
@@ -15,6 +16,7 @@
 #include <image_transport/image_transport.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <geometry_msgs/msg/pose.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include "vision_interface/msg/detections.hpp"
 
 #include "vision_interface/msg/line_segments.hpp"
@@ -49,6 +51,7 @@ public:
     void DepthCallback(const sensor_msgs::msg::Image::ConstSharedPtr &msg);
     void PoseTFCallBack(const geometry_msgs::msg::TransformStamped::SharedPtr msg);
     void PoseCallBack(const geometry_msgs::msg::Pose::SharedPtr msg);
+    void PoseStampedCallBack(const geometry_msgs::msg::PoseStamped::ConstSharedPtr msg);
     void CalParamCallback(const vision_interface::msg::CalParam::SharedPtr msg);
     void ProcessData(SyncedDataBlock &synced_data, vision_interface::msg::Detections &detections);
     void ProcessSegmentationData(SyncedDataBlock &synced_data, vision_interface::msg::LineSegments &field_line_segs_msg);
@@ -128,6 +131,14 @@ private:
     image_transport::Subscriber color_seg_sub_;
     rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
     rclcpp::Subscription<geometry_msgs::msg::Pose>::SharedPtr pose_sub_;
+    rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_stamped_sub_;
+    std::string head_pose_topic_{"/head_pose_stamped"};
+    std::string raw_head_pose_fallback_topic_{"/head_pose"};
+    double pose_max_sync_diff_ms_{40.0};
+    double pose_interpolation_max_gap_ms_{40.0};
+    double pose_sync_wait_timeout_ms_{12.0};
+    std::atomic<bool> stamped_head_pose_received_{false};
+    std::atomic<bool> head_pose_input_log_printed_{false};
     rclcpp::Subscription<vision_interface::msg::CalParam>::SharedPtr calParam_sub_; // Sub for calibration params
 
     rclcpp::CallbackGroup::SharedPtr callback_group_sub_1_;

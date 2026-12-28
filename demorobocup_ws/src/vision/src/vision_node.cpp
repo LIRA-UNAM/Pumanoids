@@ -275,14 +275,33 @@ void VisionNode::Init(const std::string &cfg_template_path, const std::string &c
 
     // init data_syncer
     use_depth_ = as_or<bool>(node["use_depth"], false);
-    data_syncer_ = std::make_shared<DataSyncer>(use_depth_);
+    if (node["head_pose"]) {
+        head_pose_topic_ = as_or<std::string>(
+            node["head_pose"]["topic"], head_pose_topic_);
+        raw_head_pose_fallback_topic_ = as_or<std::string>(
+            node["head_pose"]["raw_fallback_topic"], raw_head_pose_fallback_topic_);
+        pose_max_sync_diff_ms_ = std::max(
+            0.0, as_or<double>(node["head_pose"]["max_sync_diff_ms"], pose_max_sync_diff_ms_));
+        pose_interpolation_max_gap_ms_ = std::max(
+            0.0, as_or<double>(node["head_pose"]["max_interpolation_gap_ms"], pose_interpolation_max_gap_ms_));
+        pose_sync_wait_timeout_ms_ = std::max(
+            0.0, as_or<double>(node["head_pose"]["sync_wait_timeout_ms"], pose_sync_wait_timeout_ms_));
+    }
+    std::cout << "head pose: topic=" << head_pose_topic_
+              << " fallback=" << raw_head_pose_fallback_topic_
+              << " max_sync_diff_ms=" << pose_max_sync_diff_ms_
+              << " max_interpolation_gap_ms=" << pose_interpolation_max_gap_ms_
+              << " sync_wait_timeout_ms=" << pose_sync_wait_timeout_ms_ << std::endl;
+    data_syncer_ = std::make_shared<DataSyncer>(
+        use_depth_, pose_interpolation_max_gap_ms_, pose_sync_wait_timeout_ms_, 0.0);
     bool save_data_nonstationary = as_or<bool>(node["misc"]["save_data_nonstationary"], true);
     std::string log_root = std::string(std::getenv("HOME")) + "/Workspace/vision_log/" + getTimeString();
     data_logger_ = save_data_ ? std::make_shared<DataLogger>(log_root, save_data_nonstationary) : nullptr;
     if (data_logger_) {
         data_logger_->LogYAML(node, "vision_local.yaml");
     }
-    seg_data_syncer_ = std::make_shared<DataSyncer>(false);
+    seg_data_syncer_ = std::make_shared<DataSyncer>(
+        false, pose_interpolation_max_gap_ms_, pose_sync_wait_timeout_ms_, 0.0);
 
     // init robot color classifier
     if (node["robot_color_classifier"]) {
@@ -423,7 +442,14 @@ void VisionNode::Init(const std::string &cfg_template_path, const std::string &c
     if (offline_mode_) {
         pose_tf_sub_ = this->create_subscription<geometry_msgs::msg::TransformStamped>("/booster_vision/t_head2base", 10, std::bind(&VisionNode::PoseTFCallBack, this, std::placeholders::_1));
     } else {
-        pose_sub_ = this->create_subscription<geometry_msgs::msg::Pose>("/head_pose", 10, std::bind(&VisionNode::PoseCallBack, this, std::placeholders::_1), sub_opt_4);
+        pose_stamped_sub_ = this->create_subscription<geometry_msgs::msg::PoseStamped>(
+            head_pose_topic_, rclcpp::QoS(10),
+            std::bind(&VisionNode::PoseStampedCallBack, this, std::placeholders::_1),
+            sub_opt_4);
+        pose_sub_ = this->create_subscription<geometry_msgs::msg::Pose>(
+            raw_head_pose_fallback_topic_, 10,
+            std::bind(&VisionNode::PoseCallBack, this, std::placeholders::_1),
+            sub_opt_4);
         calParam_sub_ = this->create_subscription<vision_interface::msg::CalParam>("/booster_vision/cal_param", 10, std::bind(&VisionNode::CalParamCallback, this, std::placeholders::_1));
         pose_tf_pub_ = this->create_publisher<geometry_msgs::msg::TransformStamped>("/booster_vision/t_head2base", rclcpp::QoS(10));
     }
@@ -739,6 +765,55 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
         filtered_detections = detections;
     }
 
+    auto clamp01 = [](float value) {
+        return std::max(0.0f, std::min(1.0f, value));
+    };
+    auto estimate_robot_fallen = [&](const booster_vision::DetectionRes &detection,
+                                     const vision_interface::msg::DetectedObject &detection_obj) {
+        const float bboxWidth = static_cast<float>(std::max(1, detection.bbox.width));
+        const float bboxHeight = static_cast<float>(std::max(1, detection.bbox.height));
+        const float aspect = bboxWidth / bboxHeight;
+        const float relativeHeight = bboxHeight /
+            static_cast<float>(std::max(1, color.rows));
+
+        float range = 0.0f;
+        if (detection_obj.position_projection.size() >= 2) {
+            range = std::hypot(
+                detection_obj.position_projection[0],
+                detection_obj.position_projection[1]);
+        }
+
+        float projectedHeight = 0.0f;
+        if (range > 0.1f && intr_.fy > 1.0f) {
+            projectedHeight = range * bboxHeight / intr_.fy;
+        }
+
+        const float aspectScore = clamp01((aspect - 0.85f) / 0.75f);
+        const float projectedHeightScore = projectedHeight > 0.0f
+            ? clamp01((0.72f - projectedHeight) / 0.35f)
+            : 0.0f;
+        const float imageHeightScore = clamp01((0.32f - relativeHeight) / 0.18f);
+        const float confidence = clamp01(
+            0.35f * aspectScore +
+            0.30f * projectedHeightScore +
+            0.20f * imageHeightScore +
+            0.15f * clamp01(detection.confidence));
+        const bool fallen = confidence >= 0.65f &&
+            (aspect > 1.05f || projectedHeightScore > 0.5f);
+        return std::pair<bool, float>(fallen, confidence);
+    };
+    auto project_ground_point = [&](const cv::Point2f &pixel,
+                                    std::vector<float> &projection) {
+        const cv::Point3f point = CalculatePositionByIntersection(
+            p_eye2base, pixel, intr_);
+        if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+            !std::isfinite(point.z) || point.x <= 0.0f) {
+            return false;
+        }
+        projection = {point.x, point.y, point.z};
+        return true;
+    };
+
     std::vector<booster_vision::DetectionRes> detections_for_display;
     std::vector<cv::Point2f> positions_for_display;
     for (auto &detection : filtered_detections) {
@@ -766,6 +841,27 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
         detection_obj.position_projection = projected_position;
         detection_obj.position = pose_obj_by_depth.getTranslationVec();
 
+        if ((detection.class_name == "Opponent" ||
+             detection.class_name == "Person") &&
+            color.cols > 0 && color.rows > 0) {
+            std::vector<float> leftProjection;
+            std::vector<float> rightProjection;
+            const cv::Point2f leftPixel(
+                static_cast<float>(std::clamp(detection.bbox.x, 0, color.cols - 1)),
+                static_cast<float>(std::clamp(
+                    detection.bbox.y + detection.bbox.height, 0, color.rows - 1)));
+            const cv::Point2f rightPixel(
+                static_cast<float>(std::clamp(
+                    detection.bbox.x + detection.bbox.width, 0, color.cols - 1)),
+                static_cast<float>(std::clamp(
+                    detection.bbox.y + detection.bbox.height, 0, color.rows - 1)));
+            if (project_ground_point(leftPixel, leftProjection) &&
+                project_ground_point(rightPixel, rightProjection)) {
+                detection_obj.position_projection_left = leftProjection;
+                detection_obj.position_projection_right = rightProjection;
+            }
+        }
+
         auto xyz = p_head2base.getTranslationVec();
         auto rpy = p_head2base.getEulerAnglesVec();
         detection_obj.received_pos = {xyz[0], xyz[1], xyz[2],
@@ -779,11 +875,19 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
         detection_obj.label = detection.class_name;
 
         if ((color_classifier_ != nullptr) && (detection.class_name == "Opponent")) {
-            // get a crop of the image given detection.bbox
-            cv::Mat crop = color(detection.bbox);
-            std::string robot_color_str = color_classifier_->Classify(crop);
-            // add robot color to detection_obj
-            detection_obj.color = robot_color_str;
+            const cv::Rect imageRect(0, 0, color.cols, color.rows);
+            const cv::Rect clippedBox = detection.bbox & imageRect;
+            if (clippedBox.width > 0 && clippedBox.height > 0) {
+                detection_obj.color = color_classifier_->Classify(color(clippedBox));
+            }
+        }
+
+        if (detection.class_name == "Opponent" ||
+            detection.class_name == "Person") {
+            const auto fallenEstimate =
+                estimate_robot_fallen(detection, detection_obj);
+            detection_obj.fallen = fallenEstimate.first;
+            detection_obj.fallen_confidence = fallenEstimate.second;
         }
 
         // publish detection
@@ -1045,6 +1149,9 @@ void VisionNode::PoseTFCallBack(const geometry_msgs::msg::TransformStamped::Shar
 }
 
 void VisionNode::PoseCallBack(const geometry_msgs::msg::Pose::SharedPtr msg) {
+    if (!msg || stamped_head_pose_received_.load(std::memory_order_relaxed)) {
+        return;
+    }
     auto current_time = this->get_clock()->now();
     double timestamp = static_cast<double>(current_time.nanoseconds()) * 1e-9;
 
@@ -1059,10 +1166,64 @@ void VisionNode::PoseCallBack(const geometry_msgs::msg::Pose::SharedPtr msg) {
     data_syncer_->AddPose(PoseDataBlock(pose, timestamp));
     seg_data_syncer_->AddPose(PoseDataBlock(pose, timestamp));
 
-    if (!offline_mode_) {
+    if (!offline_mode_ && pose_tf_pub_) {
         auto tf_msg = pose.toRosTFMsg();
         tf_msg.header.stamp = builtin_interfaces::msg::Time(current_time);
 
+        pose_tf_pub_->publish(tf_msg);
+    }
+}
+
+void VisionNode::PoseStampedCallBack(const geometry_msgs::msg::PoseStamped::ConstSharedPtr msg) {
+    if (!msg) {
+        return;
+    }
+
+    const int64_t stamp_ns =
+        static_cast<int64_t>(msg->header.stamp.sec) * 1000000000LL +
+        static_cast<int64_t>(msg->header.stamp.nanosec);
+    const auto &position = msg->pose.position;
+    const auto &orientation = msg->pose.orientation;
+    const double quaternion_norm_sq =
+        orientation.x * orientation.x + orientation.y * orientation.y +
+        orientation.z * orientation.z + orientation.w * orientation.w;
+    const bool finite_pose =
+        std::isfinite(position.x) && std::isfinite(position.y) &&
+        std::isfinite(position.z) && std::isfinite(orientation.x) &&
+        std::isfinite(orientation.y) && std::isfinite(orientation.z) &&
+        std::isfinite(orientation.w) && std::isfinite(quaternion_norm_sq);
+    if (stamp_ns <= 0 || !finite_pose || quaternion_norm_sq < 1e-12) {
+        return;
+    }
+
+    stamped_head_pose_received_.store(true, std::memory_order_relaxed);
+    const double timestamp = static_cast<double>(stamp_ns) * 1e-9;
+    const double inv_quaternion_norm = 1.0 / std::sqrt(quaternion_norm_sq);
+    Pose pose(
+        static_cast<float>(position.x),
+        static_cast<float>(position.y),
+        static_cast<float>(position.z),
+        static_cast<float>(orientation.x * inv_quaternion_norm),
+        static_cast<float>(orientation.y * inv_quaternion_norm),
+        static_cast<float>(orientation.z * inv_quaternion_norm),
+        static_cast<float>(orientation.w * inv_quaternion_norm));
+    data_syncer_->AddPose(PoseDataBlock(pose, timestamp));
+    if (seg_data_syncer_) {
+        seg_data_syncer_->AddPose(PoseDataBlock(pose, timestamp));
+    }
+
+    bool expected = false;
+    if (head_pose_input_log_printed_.compare_exchange_strong(expected, true)) {
+        RCLCPP_INFO(
+            get_logger(),
+            "[vision][head pose] using SLERP source timestamp from %s frame_id=%s stamp=%d.%09u",
+            head_pose_topic_.c_str(), msg->header.frame_id.c_str(),
+            msg->header.stamp.sec, msg->header.stamp.nanosec);
+    }
+
+    if (!offline_mode_ && pose_tf_pub_) {
+        auto tf_msg = pose.toRosTFMsg();
+        tf_msg.header.stamp = msg->header.stamp;
         pose_tf_pub_->publish(tf_msg);
     }
 }

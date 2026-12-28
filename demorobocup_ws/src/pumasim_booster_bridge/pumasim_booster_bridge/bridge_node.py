@@ -124,6 +124,11 @@ class _RobotBridgeEndpoint:
         self._head_pose_pub = node.create_publisher(
             Pose, _prefix(booster_namespace, "head_pose"), booster_state_qos
         )
+        self._head_pose_stamped_pub = node.create_publisher(
+            PoseStamped,
+            _prefix(booster_namespace, "head_pose_stamped"),
+            booster_state_qos,
+        )
         self._recovery_pub = node.create_publisher(
             RawBytesMsg,
             _prefix(booster_namespace, "fall_down_recovery_state"),
@@ -141,6 +146,7 @@ class _RobotBridgeEndpoint:
         self._odom_msg = Odometer()
         self._gt_loc_msg = Odometer()
         self._head_pose_msg = Pose()
+        self._head_pose_stamped_msg = PoseStamped()
         self._recovery_msg = RawBytesMsg()
         self._twist_msg = Twist()
         self._joint_target_msg = JointState()
@@ -387,6 +393,9 @@ class _RobotBridgeEndpoint:
             self._head_pose_msg.orientation.z = float(ori.z)
             self._head_pose_msg.orientation.w = float(ori.w)
             self._head_pose_pub.publish(self._head_pose_msg)
+            self._head_pose_stamped_msg.header = msg.header
+            self._head_pose_stamped_msg.pose = self._head_pose_msg
+            self._head_pose_stamped_pub.publish(self._head_pose_stamped_msg)
 
     def _on_skill_status(self, msg: String) -> None:
         try:

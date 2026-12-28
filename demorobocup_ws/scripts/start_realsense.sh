@@ -41,7 +41,8 @@ echo "日志文件: $LOG_FILE"
 echo "========================================" > "$LOG_FILE"
 echo "RealSense 相机启动时间: $(date)" >> "$LOG_FILE"
 echo "========================================" >> "$LOG_FILE"
-nohup ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true >> "$LOG_FILE" 2>&1 &
+# Start RealSense in RoboCup-legal passive stereo mode (active IR emitter disabled).
+nohup ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true depth_module.emitter_enabled:=0 >> "$LOG_FILE" 2>&1 &
 
 # 获取进程 PID
 REALSENSE_PID=$!

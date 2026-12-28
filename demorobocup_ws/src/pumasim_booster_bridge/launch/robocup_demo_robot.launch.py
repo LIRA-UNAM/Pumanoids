@@ -77,6 +77,7 @@ def build_demo_remappings(
         ("/low_state", _prefix(booster_namespace, "low_state")),
         ("/odometer_state", _prefix(booster_namespace, "odometer_state")),
         ("/head_pose", _prefix(booster_namespace, "head_pose")),
+        ("/head_pose_stamped", _prefix(booster_namespace, "head_pose_stamped")),
         (
             "fall_down_recovery_state",
             _prefix(booster_namespace, "fall_down_recovery_state"),

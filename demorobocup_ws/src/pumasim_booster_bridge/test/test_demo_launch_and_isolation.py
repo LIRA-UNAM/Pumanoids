@@ -252,6 +252,8 @@ def test_build_demo_remappings_shared_gc_and_tf_isolation() -> None:
     assert remap_dict["/tf_static"] == "/blue_1/booster/tf_static"
     assert remap_dict["/boostercamera/head/rgb/camera_info"] == "/blue_1/camera/camera_info"
     assert remap_dict["/boostercamera/head/rgb"] == "/blue_1/booster/boostercamera/head/rgb"
+    assert remap_dict["/head_pose"] == "/blue_1/booster/head_pose"
+    assert remap_dict["/head_pose_stamped"] == "/blue_1/booster/head_pose_stamped"
 
     single = dict(
         mod.build_demo_remappings(

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -25,12 +27,24 @@ struct DataBlock {
 
 using ColorDataBlock = DataBlock<cv::Mat>;
 using DepthDataBlock = DataBlock<cv::Mat>;
-using PoseDataBlock = DataBlock<Pose>;
+
+struct PoseDataBlock : DataBlock<Pose> {
+    PoseDataBlock() = default;
+    PoseDataBlock(const Pose &data, double timestamp) :
+        DataBlock<Pose>(data, timestamp) {
+    }
+
+    // For interpolated poses, timestamp is the requested image time while
+    // nearest_source_diff still measures freshness against a real sample.
+    double nearest_source_diff{0.0};
+    double interpolation_span{0.0};
+    bool interpolated{false};
+};
 
 struct SyncedDataBlock {
     SyncedDataBlock() = default;
     SyncedDataBlock(const SyncedDataBlock &other) :
-        pose_data(other.pose_data) {
+        pose_data(other.pose_data), pose_valid(other.pose_valid) {
         color_data.timestamp = other.color_data.timestamp;
         if (other.color_data.data.empty()) {
             color_data.data = cv::Mat();
@@ -49,13 +63,14 @@ struct SyncedDataBlock {
     ColorDataBlock color_data;
     DepthDataBlock depth_data;
     PoseDataBlock pose_data;
+    bool pose_valid{false};
 };
 
 template <int MaxLength, typename T, typename Allocator = std::allocator<T>>
 class DataBuffer : public std::deque<T, Allocator> {
 public:
     DataBuffer() :
-        std::deque<T, Allocator>(MaxLength) {
+        std::deque<T, Allocator>() {
     }
     void push_back(const T &value) {
         if (this->size() == MaxLength) {
@@ -70,8 +85,15 @@ const int kPoseBufferLength = 500;
 
 class DataSyncer {
 public:
-    DataSyncer(bool enable_depth) :
-        enable_depth_(enable_depth) {
+    explicit DataSyncer(bool enable_depth,
+                        double pose_interpolation_max_gap_ms = 0.0,
+                        double pose_wait_timeout_ms = 0.0,
+                        double depth_wait_timeout_ms = 0.0) :
+        enable_depth_(enable_depth),
+        pose_interpolation_max_gap_sec_(
+            std::max(0.0, pose_interpolation_max_gap_ms) * 1e-3),
+        pose_wait_timeout_ms_(std::max(0.0, pose_wait_timeout_ms)),
+        depth_wait_timeout_ms_(std::max(0.0, depth_wait_timeout_ms)) {
     }
 
     void LoadData(const std::string &data_dir);
@@ -84,11 +106,16 @@ public:
 
 private:
     bool enable_depth_;
+    double pose_interpolation_max_gap_sec_{0.0};
+    double pose_wait_timeout_ms_{0.0};
+    double depth_wait_timeout_ms_{0.0};
 
     std::mutex depth_buffer_mutex_;
+    std::condition_variable depth_buffer_cv_;
     std::mutex pose_buffer_mutex_;
+    std::condition_variable pose_buffer_cv_;
 
-    int data_index_;
+    int data_index_{0};
     std::string data_dir_;
     std::vector<double> time_stamp_list_;
 
@@ -97,6 +124,7 @@ private:
 
     DepthBuffer depth_buffer_;
     PoseBuffer pose_buffer_;
+    std::vector<PoseDataBlock> pose_time_reset_candidates_;
 };
 
 } // namespace booster_vision
