@@ -1,9 +1,13 @@
+#include <algorithm>
 #include <cmath>
 #include <cctype>
+#include <limits>
+#include <optional>
 #ifdef BRAIN_ENABLE_BOOSTER_INTERNAL_SDK
 #include <booster_internal/robot/b1/b1_loco_internal_api.hpp>
 #endif
 #include "brain.h"
+#include "fallen_robot_avoidance_policy.h"
 #include "robot_client.h"
 #include "booster_interface/message_utils.hpp"
 #include "utils/math.h"
@@ -196,6 +200,13 @@ int RobotClient::waveHand(bool doWaveHand)
     return call(booster_interface::CreateWaveHandMsg(booster::robot::b1::HandIndex::kRightHand, doWaveHand ? booster::robot::b1::HandAction::kHandOpen : booster::robot::b1::HandAction::kHandClose));
 }
 
+void RobotClient::requestFallenRobotAvoidance()
+{
+    const auto now = brain->monotonicNow();
+    _fallenAvoidanceRequested = true;
+    _fallenAvoidanceRequestUntil = now + rclcpp::Duration(2, 0);
+}
+
 int RobotClient::setVelocity(double x, double y, double theta, bool applyMinX, bool applyMinY, bool applyMinTheta)
 {
 #ifdef BRAIN_ENABLE_RERUN
@@ -204,19 +215,213 @@ int RobotClient::setVelocity(double x, double y, double theta, bool applyMinX, b
                     rerun::TextLog(format("vx: %.2f  vy: %.2f  vtheta: %.2f", x, y, theta)));
 #endif
 
-    // rerun::Collection<rerun::Vec2D> vxLine = {{0, 0}, {x, 0}};
-    // rerun::Collection<rerun::Vec2D> vyLine = {{0, 0}, {0, -y}};
-    // rerun::Collection<rerun::Vec2D> vthetaLine = {{0, 0}, {2.0 * cos(-theta), 2.0 * sin(-theta)}};
-
-    // brain->log->log("robotframe/velocity",
-    //                 rerun::LineStrips2D({vxLine, vyLine, vthetaLine})
-    //                     .with_colors({0xFF0000FF, 0x00FF00FF, 0x0000FFFF})
-    //                     .with_radii({0.05, 0.05, 0.02})
-    //                     .with_draw_order(1.0));
-
     const double reqX = x;
     const double reqY = y;
     const double reqTheta = theta;
+    const auto now = brain->monotonicNow();
+    const bool goalieBlockingShot =
+        brain && brain->goalkeeper &&
+        brain->goalkeeper->isV2GoalkeeperActive() &&
+        brain->goalkeeper->state().decision == "block_shot";
+
+    const double desiredSpeed = std::hypot(x, y);
+    GameObject requestedFallenRobot;
+    bool forcedAvoidance = false;
+    if (_fallenAvoidanceRequested && !goalieBlockingShot) {
+        const bool requestActive =
+            _fallenAvoidanceRequestUntil.nanoseconds() > 0 &&
+            _fallenAvoidanceRequestUntil.get_clock_type() == now.get_clock_type() &&
+            now.nanoseconds() < _fallenAvoidanceRequestUntil.nanoseconds();
+        forcedAvoidance = requestActive &&
+            brain->hasFallenRobotInVisualKickZone(&requestedFallenRobot);
+        if (!forcedAvoidance) {
+            _fallenAvoidanceRequested = false;
+        }
+    }
+
+    if (!brain->data->tmImInVisualKick && !goalieBlockingShot &&
+        (forcedAvoidance || desiredSpeed > 1e-4)) {
+        const double pathAngle = forcedAvoidance ? 0.0 : std::atan2(y, x);
+        GameObject fallenRobot;
+        double entryDistance = std::numeric_limits<double>::infinity();
+        const bool fallenRobotOnPath = !forcedAvoidance &&
+            brain->findFallenRobotOnPath(pathAngle, fallenRobot, &entryDistance);
+        if (forcedAvoidance) {
+            fallenRobot = requestedFallenRobot;
+            const Point obstacleCenter = brain->robotObstacleCenterToRobot(fallenRobot);
+            entryDistance = std::max(
+                0.0,
+                std::hypot(obstacleCenter.x, obstacleCenter.y) -
+                    brain->robotObstacleRadius(fallenRobot) -
+                    brain->selfRobotCollisionRadius());
+        }
+
+        if (forcedAvoidance || fallenRobotOnPath) {
+            const Point obstacleCenter = brain->robotObstacleCenterToRobot(fallenRobot);
+            const double obstacleAngle = std::atan2(obstacleCenter.y, obstacleCenter.x);
+            const double obstacleSide = toPInPI(obstacleAngle - pathAngle);
+            const double preferredSide = obstacleSide >= 0.0 ? -1.0 : 1.0;
+            const double configuredAvoidanceSpeed = std::max(
+                0.0, brain->get_parameter("obstacle_avoidance.robot_avoidance_speed").as_double());
+            const double configuredMinimumVy = std::max(
+                0.0, brain->get_parameter("obstacle_avoidance.robot_avoidance_min_vy").as_double());
+            const double configuredReverseSpeed = std::max(
+                0.0, brain->get_parameter("obstacle_avoidance.robot_avoidance_reverse_speed").as_double());
+            double forwardSpeed = forcedAvoidance || entryDistance < 0.35
+                ? 0.0
+                : std::min(desiredSpeed, std::min(std::max(0.0, brain->config->vxLimit), configuredAvoidanceSpeed * 0.8));
+            const double lateralSpeed = std::min(
+                {std::max(0.0, brain->config->vyLimit),
+                 configuredAvoidanceSpeed,
+                 std::max(configuredMinimumVy, 0.20)});
+
+            struct AvoidanceCandidate { double x = 0.0; double y = 0.0; double clearance = 0.0; };
+            const auto makeCandidate = [&](double side, double candidateForwardSpeed) {
+                AvoidanceCandidate candidate;
+                const auto velocity = fallen_robot_avoidance_policy::makeAvoidanceVelocity(
+                    pathAngle, candidateForwardSpeed, lateralSpeed, side,
+                    std::max(0.0, brain->config->vxLimit),
+                    std::max(0.0, brain->config->vyLimit));
+                auto limitedVelocity = robot_path_planner_policy::limitVelocityMagnitude(
+                    {velocity.x, velocity.y}, configuredAvoidanceSpeed);
+                if (limitedVelocity.x < -1e-4) {
+                    limitedVelocity = robot_path_planner_policy::limitVelocityMagnitude(
+                        limitedVelocity, std::min(configuredAvoidanceSpeed, configuredReverseSpeed));
+                }
+                candidate.x = limitedVelocity.x;
+                candidate.y = limitedVelocity.y;
+                const double speed = std::hypot(candidate.x, candidate.y);
+                const bool movingAwayFromPrimary =
+                    candidate.x * obstacleCenter.x + candidate.y * obstacleCenter.y <= 1e-6;
+                if (speed > 1e-4) {
+                    const double candidateAngle = std::atan2(candidate.y, candidate.x);
+                    candidate.clearance = entryDistance <= 0.01
+                        ? brain->distToDepthObstacle(candidateAngle)
+                        : brain->distToObstacle(candidateAngle, movingAwayFromPrimary ? &fallenRobot : nullptr);
+                }
+                return candidate;
+            };
+
+            const double minimumClearance = std::max(
+                std::max(0.45, std::min(1.0, brain->config->safeDistance)),
+                brain->config->collisionThreshold + 0.15);
+            const bool sameTarget = _fallenAvoidanceTargetValid &&
+                std::hypot(
+                    fallenRobot.posToField.x - _fallenAvoidanceTargetX,
+                    fallenRobot.posToField.y - _fallenAvoidanceTargetY) < 1.0;
+            const bool sideLockActive = sameTarget &&
+                std::fabs(_fallenAvoidanceSide) > 0.1 &&
+                _fallenAvoidanceSideLockUntil.nanoseconds() > 0 &&
+                _fallenAvoidanceSideLockUntil.get_clock_type() == now.get_clock_type() &&
+                now.nanoseconds() < _fallenAvoidanceSideLockUntil.nanoseconds();
+
+            auto positiveCandidate = makeCandidate(1.0, forwardSpeed);
+            auto negativeCandidate = makeCandidate(-1.0, forwardSpeed);
+            double avoidSide = fallen_robot_avoidance_policy::selectAvoidanceSide(
+                preferredSide, _fallenAvoidanceSide, sideLockActive,
+                positiveCandidate.clearance, negativeCandidate.clearance, minimumClearance);
+            auto selectedCandidate = avoidSide > 0.0 ? positiveCandidate : negativeCandidate;
+
+            if (selectedCandidate.clearance < minimumClearance && forwardSpeed > 1e-4) {
+                forwardSpeed = 0.0;
+                positiveCandidate = makeCandidate(1.0, forwardSpeed);
+                negativeCandidate = makeCandidate(-1.0, forwardSpeed);
+                avoidSide = fallen_robot_avoidance_policy::selectAvoidanceSide(
+                    preferredSide, _fallenAvoidanceSide, sideLockActive,
+                    positiveCandidate.clearance, negativeCandidate.clearance, minimumClearance);
+                selectedCandidate = avoidSide > 0.0 ? positiveCandidate : negativeCandidate;
+            }
+
+            bool avoidanceDirectionSafe =
+                lateralSpeed > 1e-4 && selectedCandidate.clearance >= minimumClearance;
+            if (!avoidanceDirectionSafe) {
+                const double localGoalDistance = std::max(1.0, std::min(2.0, brain->config->safeDistance + 0.5));
+                const double planningClearance = std::max(
+                    0.0, brain->get_parameter("obstacle_avoidance.robot_path_clearance").as_double());
+                auto localPlan = brain->planRobotPath(
+                    localGoalDistance * std::cos(pathAngle),
+                    localGoalDistance * std::sin(pathAngle),
+                    planningClearance, _fallenAvoidanceSide,
+                    sameTarget && std::fabs(_fallenAvoidanceSide) > 0.1,
+                    sideLockActive);
+                if (sideLockActive && !localPlan.direct && !localPlan.hasPath) {
+                    localPlan = brain->planRobotPath(
+                        localGoalDistance * std::cos(pathAngle),
+                        localGoalDistance * std::sin(pathAngle),
+                        planningClearance, _fallenAvoidanceSide, true, false);
+                }
+                if (localPlan.hasPath) {
+                    double escapeAngle = localPlan.direct
+                        ? pathAngle
+                        : std::atan2(localPlan.waypoint.y, localPlan.waypoint.x);
+                    const double maximumEscapeSpeed = std::cos(escapeAngle) < 0.0
+                        ? std::min(configuredAvoidanceSpeed, configuredReverseSpeed)
+                        : configuredAvoidanceSpeed;
+                    const double minimumEscapeVy = std::min(
+                        {configuredMinimumVy, std::max(0.0, brain->config->vyLimit), maximumEscapeSpeed});
+                    const double adjustedEscapeAngle =
+                        robot_path_planner_policy::angleWithMinimumLateralSpeed(
+                            escapeAngle, maximumEscapeSpeed, minimumEscapeVy,
+                            std::fabs(localPlan.avoidanceSide) > 0.1 ? localPlan.avoidanceSide : avoidSide);
+                    const auto clearanceAt = [&](double angle) {
+                        return (localPlan.escapingOverlap || entryDistance <= 0.01)
+                            ? brain->distToDepthObstacle(angle)
+                            : brain->distToObstacle(angle);
+                    };
+                    double escapeClearance = clearanceAt(escapeAngle);
+                    const double adjustedClearance = clearanceAt(adjustedEscapeAngle);
+                    if (adjustedClearance >= 0.20) {
+                        escapeAngle = adjustedEscapeAngle;
+                        escapeClearance = adjustedClearance;
+                    }
+                    const double requiredClearance = (localPlan.escapingOverlap || entryDistance <= 0.01)
+                        ? 0.20 : minimumClearance;
+                    if (std::isfinite(escapeAngle) && escapeClearance >= requiredClearance) {
+                        const double minimumSpeed = std::max(
+                            0.0, brain->get_parameter("obstacle_avoidance.robot_avoidance_min_speed").as_double());
+                        const double escapeSpeed = robot_path_planner_policy::velocityForPath(
+                            escapeAngle, std::max(0.0, brain->config->vxLimit),
+                            std::max(0.0, brain->config->vyLimit), localGoalDistance,
+                            std::max(0.0, localPlan.minimumClearance), maximumEscapeSpeed,
+                            minimumSpeed, minimumEscapeVy);
+                        const auto escapeVelocity = robot_path_planner_policy::limitVelocityMagnitude(
+                            {escapeSpeed * std::cos(escapeAngle), escapeSpeed * std::sin(escapeAngle)},
+                            maximumEscapeSpeed);
+                        selectedCandidate = {escapeVelocity.x, escapeVelocity.y, escapeClearance};
+                        avoidanceDirectionSafe = std::hypot(selectedCandidate.x, selectedCandidate.y) > 1e-4;
+                        if (std::fabs(selectedCandidate.y) > 0.05) {
+                            avoidSide = std::copysign(1.0, selectedCandidate.y);
+                        } else if (std::fabs(localPlan.avoidanceSide) > 0.1) {
+                            avoidSide = localPlan.avoidanceSide;
+                        }
+                    }
+                }
+            }
+            if (avoidanceDirectionSafe) {
+                x = selectedCandidate.x;
+                y = selectedCandidate.y;
+                theta = 0.0;
+                const bool sideFirstSelected = std::fabs(_fallenAvoidanceSide) <= 0.1;
+                const bool sideChanged = _fallenAvoidanceSide * avoidSide < 0.0;
+                if (sideFirstSelected || sideChanged) {
+                    const double lockMsecs = std::max(
+                        0.0, brain->get_parameter("obstacle_avoidance.avoidance_direction_lock_msecs").as_double());
+                    _fallenAvoidanceSideLockUntil = now + rclcpp::Duration::from_seconds(lockMsecs / 1000.0);
+                }
+                _fallenAvoidanceSide = avoidSide;
+                _fallenAvoidanceTargetX = fallenRobot.posToField.x;
+                _fallenAvoidanceTargetY = fallenRobot.posToField.y;
+                _fallenAvoidanceTargetValid = true;
+            } else {
+                x = 0.0;
+                y = 0.0;
+                const double recoveryRate = std::min(
+                    std::max(0.0, brain->config->vthetaLimit),
+                    std::max(0.0, brain->get_parameter("obstacle_avoidance.blocked_recovery_turn_rate").as_double()));
+                theta = avoidSide * recoveryRate;
+            }
+        }
+    }
 
     // 速度指令太小时, 给一个最小速度, 以防止不响应 TODO 转为参数化
     double minx = 0.3, miny = 0.3, mintheta = 0.3;
@@ -444,287 +649,344 @@ int RobotClient::moveToPoseOnField(double tx, double ty, double ttheta, double l
 }
 
 int RobotClient::moveToPoseOnField2(double tx, double ty, double ttheta, double longRangeThreshold, double turnThreshold, double vxLimit, double vyLimit, double vthetaLimit, double xTolerance, double yTolerance, double thetaTolerance, bool avoidObstacle) {
-    static string mode = "longRange";
-    static bool isBacking = false;
-    static rclcpp::Time timeEndAvoid = brain->monotonicNow();
-    static double avoidDir = 1.0; // 1.0 for turn left, -1.0 for turn right
-    const double SAFE_DIST = brain->config->safeDistance;
-    const double AVOID_SECS = brain->config->avoidSecs;
-
-    
-
-    double range = norm(tx - brain->data->robotPoseToField.x, ty - brain->data->robotPoseToField.y);
-    if (range > longRangeThreshold * (mode == "longRange" ? 0.9 : 1.0)) { // 距离较远时, 优先转向目标点走过去, 而不是直接调整位置
-        mode = "longRange";
+    const double safeDist = std::max(0.2, brain->config->safeDistance);
+    const auto now = brain->monotonicNow();
+    const double range = norm(tx - brain->data->robotPoseToField.x, ty - brain->data->robotPoseToField.y);
+    if (range > longRangeThreshold * (_move2LongRange ? 0.9 : 1.0)) {
+        _move2LongRange = true;
     } else {
-        mode = "shortRange";
+        _move2LongRange = false;
     }
 
-    double vx, vy, vtheta;
-    double tarDir = atan2(ty - brain->data->robotPoseToField.y, tx - brain->data->robotPoseToField.x);
-    double faceDir = brain->data->robotPoseToField.theta;
-    double tarDir_r = toPInPI(tarDir - faceDir); // 目标点相对于当前朝向的角度
-    auto now = brain->monotonicNow();
-    if (mode == "longRange") { // 距离较远时, 优先转向目标点走过去, 而不是直接调整位置
-        // 不避障时
-        if (fabs(tarDir_r) > turnThreshold) { // 转向目标方向
+    double vx = 0.0, vy = 0.0, vtheta = 0.0;
+    const double tarDir = atan2(ty - brain->data->robotPoseToField.y, tx - brain->data->robotPoseToField.x);
+    const double faceDir = brain->data->robotPoseToField.theta;
+    const double tarDir_r = toPInPI(tarDir - faceDir);
+    const double configuredMinimumVy = std::max(
+        0.0, brain->get_parameter("obstacle_avoidance.robot_avoidance_min_vy").as_double());
+    const double avoidanceVyLimit = std::min(
+        std::max(0.0, brain->config->vyLimit),
+        std::max(std::max(0.0, vyLimit), configuredMinimumVy));
+
+    ObstacleAvoidanceLogRecord avoidanceLog;
+    avoidanceLog.source = "move2";
+    avoidanceLog.reason = "direct";
+    avoidanceLog.targetX = tx;
+    avoidanceLog.targetY = ty;
+    avoidanceLog.targetRange = range;
+    avoidanceLog.targetAngle = tarDir_r;
+    avoidanceLog.safeDistance = safeDist;
+
+    const auto blockedRecoveryTurn = [&](double selectedAngle) {
+        const double configuredRate = std::max(
+            0.0, brain->get_parameter("obstacle_avoidance.blocked_recovery_turn_rate").as_double());
+        const double rate = std::min(configuredRate, std::max(0.0, vthetaLimit));
+        if (!std::isfinite(rate) || rate <= 1e-4) return 0.0;
+        const double delta = toPInPI(selectedAngle - tarDir_r);
+        return (std::fabs(delta) > 0.1 ? std::copysign(rate, delta) : rate);
+    };
+
+    bool avoidanceCommand = false;
+    const auto applyAvoidance = [&]() {
+        if (!avoidObstacle) {
+            _move2AvoidActive = false;
+            _move2AvoidSide = 0.0;
+            return false;
+        }
+        const double planningClearance = std::max(
+            0.0, brain->get_parameter("obstacle_avoidance.robot_path_clearance").as_double());
+        const double lockMsecs = std::max(
+            0.0, brain->get_parameter("obstacle_avoidance.avoidance_direction_lock_msecs").as_double());
+        const bool preferPreviousSide = _move2AvoidActive && std::fabs(_move2AvoidSide) > 0.1;
+        const bool hardLockActive = preferPreviousSide &&
+            _move2AvoidUntil.nanoseconds() > 0 &&
+            _move2AvoidUntil.get_clock_type() == now.get_clock_type() &&
+            now.nanoseconds() < _move2AvoidUntil.nanoseconds();
+        auto plan = brain->planRobotPath(
+            range * std::cos(tarDir_r), range * std::sin(tarDir_r),
+            planningClearance, _move2AvoidSide, preferPreviousSide, hardLockActive);
+        if (hardLockActive && !plan.direct && !plan.hasPath) {
+            plan = brain->planRobotPath(
+                range * std::cos(tarDir_r), range * std::sin(tarDir_r),
+                planningClearance, _move2AvoidSide, true, false);
+        }
+        const double targetClearance = brain->distToObstacle(tarDir_r);
+        avoidanceLog.planDirect = plan.direct;
+        avoidanceLog.planHasPath = plan.hasPath;
+        avoidanceLog.escapingOverlap = plan.escapingOverlap;
+        avoidanceLog.overlappingObstacleCount = plan.overlappingObstacleCount;
+        avoidanceLog.waypointX = plan.waypoint.x;
+        avoidanceLog.waypointY = plan.waypoint.y;
+        avoidanceLog.pathMinimumClearance = plan.minimumClearance;
+        avoidanceLog.pathStartClearance = plan.startClearance;
+        avoidanceLog.escapeClearanceGain = plan.escapeClearanceGain;
+        avoidanceLog.avoidanceSide = plan.avoidanceSide;
+        avoidanceLog.pathClearance = planningClearance;
+        avoidanceLog.targetClearance = targetClearance;
+        avoidanceLog.selectedAngle = tarDir_r;
+        avoidanceLog.selectedClearance = targetClearance;
+
+        const bool routeBlocked = !plan.direct ||
+            targetClearance < std::min(safeDist, range + 0.15);
+        if (!routeBlocked) {
+            _move2AvoidActive = false;
+            _move2AvoidSide = 0.0;
+            return false;
+        }
+        _move2AvoidActive = true;
+        avoidanceCommand = true;
+
+        double avoidAngle = (!plan.direct && plan.hasPath)
+            ? std::atan2(plan.waypoint.y, plan.waypoint.x)
+            : brain->calcAvoidDir(tarDir_r, safeDist);
+        const bool visualPathSafe = plan.direct || plan.escapingOverlap ||
+            (plan.hasPath && plan.minimumClearance >= -0.01);
+        double selectedClearance = plan.escapingOverlap
+            ? brain->distToDepthObstacle(avoidAngle)
+            : brain->distToObstacle(avoidAngle);
+        bool usedScanFallback = false;
+        if (!visualPathSafe || selectedClearance < 0.20) {
+            avoidAngle = brain->calcAvoidDir(tarDir_r, safeDist);
+            selectedClearance = brain->distToObstacle(avoidAngle);
+            usedScanFallback = true;
+        }
+        if (!std::isfinite(avoidAngle) || selectedClearance < 0.20) {
             vx = 0.0;
             vy = 0.0;
-            vtheta = tarDir_r;
-        } else { // 向前走, 同时微微转向
-            vx = cap(range, vxLimit, -vxLimit);
-            vy = 0.0;
-            vtheta = tarDir_r;
+            vtheta = blockedRecoveryTurn(avoidAngle);
+            avoidanceLog.reason = std::fabs(vtheta) > 1e-4 ? "blocked_turn" : "blocked_stop";
+            avoidanceLog.selectedAngle = avoidAngle;
+            avoidanceLog.selectedClearance = selectedClearance;
+            return true;
         }
-        // 若避障, 则 override 上面的指令
-        if (avoidObstacle) {
-            if (now < timeEndAvoid) { // 在避障中, 执行避障逻辑
-                double distToObstacle = brain->distToObstacle(0);
-                if (distToObstacle < SAFE_DIST / 2.0) { // 距离障碍物太近, 后退
-                    isBacking = true;
-                    timeEndAvoid = now + rclcpp::Duration(AVOID_SECS, 0.0);
-                    avoidDir = brain->calcAvoidDir(tarDir_r, SAFE_DIST) > 0 ? 1.0 : -1.0;
-                    vx = -0.2;
-                    vy = avoidDir * 0.2;
-                    vtheta = 0.0; 
-                }else if (brain->distToObstacle(0) < SAFE_DIST + (isBacking ? 0.5 : 0.0)) { // 距离障碍物较近, 转向
-                    isBacking = false;
-                    timeEndAvoid = now + rclcpp::Duration(AVOID_SECS, 0.0);
-                    bool alwaysLeft = false;
-                    brain->get_parameter("obstacle_avoidance.always_turn_left", alwaysLeft);
-                    if (alwaysLeft) avoidDir = 1.0;
-                    else avoidDir = brain->calcAvoidDir(tarDir_r, SAFE_DIST) > 0 ? 1.0 : -1.0;
-                    vx = 0.0;
-                    vy = 0.0;
-                    vtheta = avoidDir * brain->config->vthetaLimit;
-                } else {
-                    vx = vxLimit;
-                    if (brain->distToObstacle(tarDir_r) < SAFE_DIST * 2) vxLimit *= 0.5;
-                    vy = 0.0;
-                    vtheta = 0.0;
-                }
-            } else {
-                double distToObstacle = brain->distToObstacle(tarDir_r);
-                if (distToObstacle < SAFE_DIST * 2) vxLimit = 0.5;
-                if (distToObstacle < SAFE_DIST) {
-                    timeEndAvoid = now + rclcpp::Duration(AVOID_SECS, 0.0);
-                    avoidDir = brain->calcAvoidDir(tarDir_r, SAFE_DIST) > 0 ? 1.0 : -1.0;
 
-                    vx = 0.0;
-                    vy = 0.0;
-                    vtheta = 0.0;
-                }
+        const double preferredSpeed = std::max(
+            0.0, brain->get_parameter("obstacle_avoidance.robot_avoidance_speed").as_double());
+        const double reverseSpeed = std::max(
+            0.0, brain->get_parameter("obstacle_avoidance.robot_avoidance_reverse_speed").as_double());
+        const double maximumSpeed = std::cos(avoidAngle) < 0.0
+            ? std::min(preferredSpeed, reverseSpeed)
+            : preferredSpeed;
+        const double minimumVy = std::min({configuredMinimumVy, avoidanceVyLimit, maximumSpeed});
+        const double adjustedAngle = robot_path_planner_policy::angleWithMinimumLateralSpeed(
+            avoidAngle, maximumSpeed, minimumVy,
+            std::fabs(plan.avoidanceSide) > 0.1 ? plan.avoidanceSide : _move2AvoidSide);
+        if (std::fabs(toPInPI(adjustedAngle - avoidAngle)) > 1e-4) {
+            const double adjustedClearance = plan.escapingOverlap
+                ? brain->distToDepthObstacle(adjustedAngle)
+                : brain->distToObstacle(adjustedAngle);
+            if (adjustedClearance >= 0.20) {
+                avoidAngle = adjustedAngle;
+                selectedClearance = adjustedClearance;
             }
-
-            // double distToObstacle = brain->distToObstacle(tarDir_r);
-            // double safeAngle = tarDir_r;
-            // if (distToObstacle < SAFE_DIST) {
-            //     cout << "distToObstacle < SAFE_DIST" << endl;
-            //     // find a safe and close direction
-            //     auto res = brain->findSafeDirections(tarDir_r, SAFE_DIST);
-            //     bool leftFound = res[0] > 0.5;
-            //     bool rightFound = res[2] > 0.5;
-            //     double angleLeft = res[1];
-            //     double angleRight = res[3];
-            //     if (leftFound && rightFound) {
-            //         if (fabs(angleLeft - faceDir) < fabs(angleRight - faceDir)) {
-            //             safeAngle = angleLeft;
-            //         } else {
-            //             safeAngle = angleRight;
-            //         }
-            //     } else if (leftFound) {
-            //         safeAngle = angleLeft;
-            //     } else if (rightFound) {
-            //         safeAngle = angleRight;
-            //     }
-
-            //     if (fabs(toPInPI(faceDir - tarDir_r)) - fabs(toPInPI(safeAngle - tarDir_r)) > 0) {
-            //         vx = 0.5;
-            //         vy = 0.0;
-            //         vtheta = toPInPI(safeAngle - faceDir);
-            //     } else {
-            //         vx = 0.0;
-            //         vy = 0.0;
-            //         vtheta = toPInPI(safeAngle - faceDir);
-            //     }
-            // } else {
-
-            // }
         }
-    } else if (mode == "shortRange") { // 距离较近时, 直接调整位置
-        
-        // 不避障时
-        vx = range * cos(tarDir_r);
-        vy = range * sin(tarDir_r);
-        vtheta = toPInPI(ttheta - faceDir); // 转向期望的方向
-        if (fabs(vx) < xTolerance && fabs(vy) < yTolerance && fabs(vtheta) < thetaTolerance) {
-            vx = 0.0;
-            vy = 0.0;
-            vtheta = 0.0;
+        const double minimumSpeed = std::max(
+            0.0, brain->get_parameter("obstacle_avoidance.robot_avoidance_min_speed").as_double());
+        const double clearance = plan.direct
+            ? std::max(0.25, std::min(safeDist, 0.60))
+            : std::max(0.0, plan.minimumClearance);
+        const double avoidSpeed = robot_path_planner_policy::velocityForPath(
+            avoidAngle, std::max(0.0, vxLimit), avoidanceVyLimit, range,
+            clearance, maximumSpeed, minimumSpeed, minimumVy);
+        const auto limitedVelocity = robot_path_planner_policy::limitVelocityMagnitude(
+            {avoidSpeed * std::cos(avoidAngle), avoidSpeed * std::sin(avoidAngle)},
+            maximumSpeed);
+        vx = limitedVelocity.x;
+        vy = limitedVelocity.y;
+        vtheta = 0.0;
+        avoidanceLog.reason = plan.escapingOverlap
+            ? "escape_overlap"
+            : ((usedScanFallback || !plan.hasPath) ? "scan_fallback" : "detour");
+        avoidanceLog.selectedAngle = avoidAngle;
+        avoidanceLog.selectedClearance = selectedClearance;
+        const double selectedSide = std::fabs(std::sin(avoidAngle)) > 0.05
+            ? std::copysign(1.0, std::sin(avoidAngle))
+            : plan.avoidanceSide;
+        if (std::fabs(selectedSide) > 0.1) {
+            const bool sideFirstSelected = std::fabs(_move2AvoidSide) <= 0.1;
+            const bool sideChanged = _move2AvoidSide * selectedSide < 0.0;
+            if (sideFirstSelected || sideChanged) {
+                _move2AvoidUntil = now + rclcpp::Duration::from_seconds(lockMsecs / 1000.0);
+            }
+            _move2AvoidSide = selectedSide;
+            avoidanceLog.avoidanceSide = selectedSide;
         }
+        if (std::hypot(vx, vy) < 1e-4) {
+            vtheta = blockedRecoveryTurn(avoidAngle);
+            avoidanceLog.reason = std::fabs(vtheta) > 1e-4 ? "blocked_turn" : "blocked_stop";
+        }
+        _move2Backing = std::cos(avoidAngle) < 0.0;
+        return true;
+    };
 
-
-        if (avoidObstacle) { // 避障时, 有障碍物则覆盖上面的指令
-            double distToObstacle = brain->distToObstacle(tarDir_r);
-            // TODO: 距离太小时 Backout
-            if (distToObstacle < SAFE_DIST) {
+    if (!applyAvoidance()) {
+        if (_move2LongRange) {
+            if (fabs(tarDir_r) > turnThreshold) {
                 vx = 0.0;
                 vy = 0.0;
-                vtheta = tarDir_r; // 转向目标方向, 关注障碍物
+                vtheta = tarDir_r;
+            } else {
+                vx = cap(range, vxLimit, -vxLimit);
+                vy = 0.0;
+                vtheta = tarDir_r;
+            }
+        } else {
+            vx = range * cos(tarDir_r);
+            vy = range * sin(tarDir_r);
+            vtheta = toPInPI(ttheta - faceDir);
+            if (fabs(vx) < xTolerance && fabs(vy) < yTolerance && fabs(vtheta) < thetaTolerance) {
+                vx = 0.0;
+                vy = 0.0;
+                vtheta = 0.0;
             }
         }
     }
 
     vx = cap(vx, vxLimit, -vxLimit);
-    vy = cap(vy, vyLimit, -vyLimit);
-    vtheta = cap(vtheta, vthetaLimit, -vthetaLimit); 
+    vy = cap(vy, avoidanceCommand ? avoidanceVyLimit : vyLimit, -(avoidanceCommand ? avoidanceVyLimit : vyLimit));
+    vtheta = cap(vtheta, vthetaLimit, -vthetaLimit);
+    avoidanceLog.sentVx = vx;
+    avoidanceLog.sentVy = vy;
+    avoidanceLog.sentVtheta = vtheta;
+    if (avoidObstacle) brain->logObstacleAvoidance(std::move(avoidanceLog));
     return setVelocity(vx, vy, vtheta);
 }
 
 int RobotClient::moveToPoseOnField3(double tx, double ty, double ttheta, double longRangeThreshold, double turnThreshold, double vxLimit, double vyLimit, double vthetaLimit, double xTolerance, double yTolerance, double thetaTolerance, bool avoidObstacle) {
-    static string mode = "longRange";
-    static bool should_avoid_in_move = false;
-    bool isFreekickStartPlacing = brain->isFreekickStartPlacing();
-
-    const double SAFE_DIST = isFreekickStartPlacing ? brain->get_parameter("obstacle_avoidance.freekick_start_placing_safe_distance").get_value<double>() : brain->config->safeDistance;
-    const double AVOID_SECS = isFreekickStartPlacing ? brain->get_parameter("obstacle_avoidance.freekick_start_placing_avoid_secs").get_value<double>() : brain->config->avoidSecs;
-
-    double range = norm(tx - brain->data->robotPoseToField.x, ty - brain->data->robotPoseToField.y);
-    if (range > longRangeThreshold * (mode == "longRange" ? 0.9 : 1.0)) { // 距离较远时, 优先转向目标点走过去, 而不是直接调整位置
-        mode = "longRange";
+    const bool isFreekickStartPlacing = brain->isFreekickStartPlacing();
+    const double safeDist = std::max(
+        0.2,
+        isFreekickStartPlacing
+            ? brain->get_parameter("obstacle_avoidance.freekick_start_placing_safe_distance").as_double()
+            : brain->config->safeDistance);
+    const auto now = brain->monotonicNow();
+    const double range = norm(tx - brain->data->robotPoseToField.x, ty - brain->data->robotPoseToField.y);
+    if (range > longRangeThreshold * (_move3LongRange ? 0.9 : 1.0)) {
+        _move3LongRange = true;
     } else {
-        mode = "shortRange";
+        _move3LongRange = false;
     }
 
-    double vx, vy, vtheta;
-    double tarDir = atan2(ty - brain->data->robotPoseToField.y, tx - brain->data->robotPoseToField.x);
-    double faceDir = brain->data->robotPoseToField.theta;
-    double tarDir_r = toPInPI(tarDir - faceDir); // 目标点相对于当前朝向的角度
-    if (mode == "longRange") { // 距离较远时, 优先转向目标点走过去, 而不是直接调整位置
-        // brain->log->log("debug/freekick_position", rerun::TextLog(format(
-        //         "long range"
-        // )));
-        // 不避障时
-        if (fabs(tarDir_r) > turnThreshold) { // 转向目标方向
-            vx = 0.0;
-            vy = 0.0;
-            vtheta = tarDir_r;
-        } else { // 向前走, 同时微微转向
-            vx = cap(range, vxLimit, -vxLimit);
-            vy = 0.0;
-            vtheta = tarDir_r;
+    double vx = 0.0, vy = 0.0, vtheta = 0.0;
+    const double tarDir = atan2(ty - brain->data->robotPoseToField.y, tx - brain->data->robotPoseToField.x);
+    const double faceDir = brain->data->robotPoseToField.theta;
+    const double tarDir_r = toPInPI(tarDir - faceDir);
+    const double configuredMinimumVy = std::max(
+        0.0, brain->get_parameter("obstacle_avoidance.robot_avoidance_min_vy").as_double());
+    const double avoidanceVyLimit = std::min(
+        std::max(0.0, brain->config->vyLimit),
+        std::max(std::max(0.0, vyLimit), configuredMinimumVy));
+
+    bool avoidanceCommand = false;
+    if (avoidObstacle) {
+        const double planningClearance = std::max(
+            0.0, brain->get_parameter("obstacle_avoidance.robot_path_clearance").as_double());
+        const double lockMsecs = std::max(
+            0.0, brain->get_parameter("obstacle_avoidance.avoidance_direction_lock_msecs").as_double());
+        const bool preferPreviousSide = _move3AvoidActive && std::fabs(_move3AvoidSide) > 0.1;
+        const bool hardLockActive = preferPreviousSide &&
+            _move3AvoidUntil.nanoseconds() > 0 &&
+            _move3AvoidUntil.get_clock_type() == now.get_clock_type() &&
+            now.nanoseconds() < _move3AvoidUntil.nanoseconds();
+        auto plan = brain->planRobotPath(
+            range * std::cos(tarDir_r), range * std::sin(tarDir_r),
+            planningClearance, _move3AvoidSide, preferPreviousSide, hardLockActive);
+        if (hardLockActive && !plan.direct && !plan.hasPath) {
+            plan = brain->planRobotPath(
+                range * std::cos(tarDir_r), range * std::sin(tarDir_r),
+                planningClearance, _move3AvoidSide, true, false);
         }
-        // 若避障, 则 override 上面的指令
-        if (avoidObstacle) {
-            double mostViableDir = 0; // 最可行的方向, 用于避障时的转向
-            double distToObstacleMostViable = brain->distToObstacle(0); // 最可行方向的距离障碍物
-            for (size_t i = 1; i <= 10; i++)
-            {
-                double tarDir_r_temp = toPInPI(0 + M_PI / 10 * i);
-                double distToObstacle_temp = brain->distToObstacle(tarDir_r_temp);
-                if (distToObstacle_temp > SAFE_DIST) {
-                    mostViableDir = tarDir_r_temp;
-                    break;
-                }
-
-                tarDir_r_temp = toPInPI(0 - M_PI / 10 * i);
-                distToObstacle_temp = brain->distToObstacle(tarDir_r_temp);
-                if (distToObstacle_temp > SAFE_DIST) {
-                    mostViableDir = tarDir_r_temp;
-                    break;
-                }
+        const double targetClearance = brain->distToObstacle(tarDir_r);
+        if (!plan.direct || targetClearance < std::min(safeDist, range + 0.15)) {
+            _move3AvoidActive = true;
+            avoidanceCommand = true;
+            double avoidAngle = (!plan.direct && plan.hasPath)
+                ? std::atan2(plan.waypoint.y, plan.waypoint.x)
+                : brain->calcAvoidDir(tarDir_r, safeDist);
+            const bool visualPathSafe = plan.direct || plan.escapingOverlap ||
+                (plan.hasPath && plan.minimumClearance >= -0.01);
+            double selectedClearance = plan.escapingOverlap
+                ? brain->distToDepthObstacle(avoidAngle)
+                : brain->distToObstacle(avoidAngle);
+            if (!visualPathSafe || selectedClearance < 0.20) {
+                avoidAngle = brain->calcAvoidDir(tarDir_r, safeDist);
+                selectedClearance = brain->distToObstacle(avoidAngle);
             }
-            if (should_avoid_in_move) { // 在避障中, 执行避障逻辑
-                double distToObstacle = brain->distToObstacle(0);
-                // brain->log->log("debug/freekick_position", rerun::TextLog(format(
-                //         "side move distToObstacle: %.2f, SAFE_DIST: %.2f",
-                //         distToObstacle, SAFE_DIST
-                // )));
-                vx = 0;
-                vy = (mostViableDir - tarDir_r > 0 ? 0.3 : -0.3); // 向最可行的方向侧移
-                vtheta = 0.0;
-                if (distToObstacle < SAFE_DIST) { // 距离障碍物较近, 侧移动
-                    should_avoid_in_move = true;
-                } else {
-                    vx = vxLimit;
-                    if (brain->distToObstacle(tarDir_r) < SAFE_DIST * 2) vxLimit *= 0.5;
-                    vy = 0.0;
-                    vtheta = 0.0;
-                    should_avoid_in_move = false; // 结束避障
-                }
-            } else {
-                double distToObstacle = brain->distToObstacle(tarDir_r);
-                if (distToObstacle < SAFE_DIST * 3) vxLimit = 0.5;
-                if (distToObstacle < SAFE_DIST) {
-                    should_avoid_in_move = true; // 开始避障
-
-                    // brain->log->log("debug/freekick_position", rerun::TextLog(format(
-                    //         "long range zero case"
-                    // )));
-
-                    vx = 0.0;
-                    vy = 0.0;
-                    vtheta = 0.0;
-                }
-            }
-
-        }
-    } else if (mode == "shortRange") { // 距离较近时, 直接调整位置
-        // brain->log->log("debug/freekick_position", rerun::TextLog(format(
-        //     "shortRange"
-        // )));
-       // 不避障时
-        vx = range * cos(tarDir_r);
-        vy = range * sin(tarDir_r);
-        vtheta = toPInPI(ttheta - faceDir); // 转向期望的方向
-        if (fabs(vx) < xTolerance && fabs(vy) < yTolerance && fabs(vtheta) < thetaTolerance) {
-            vx = 0.0;
-            vy = 0.0;
-            vtheta = 0.0;
-
-            // brain->log->log("debug/freekick_position", rerun::TextLog(format(
-            //     "shortRange zero case"
-            // )));
-        }
-
-
-        if (avoidObstacle) { // 避障时, 有障碍物则覆盖上面的指令
-            double distToObstacle = brain->distToObstacle(tarDir_r);
-
-            double mostViableDir = tarDir_r; // 最可行的方向, 用于避障时的转向
-            double distToObstacleMostViable = distToObstacle; // 最可行方向的距离障碍物
-            for (size_t i = 1; i <= 10; i++)
-            {
-                double tarDir_r_temp = toPInPI(tarDir_r + M_PI / 10 * i);
-                double distToObstacle_temp = brain->distToObstacle(tarDir_r_temp);
-                if (distToObstacle_temp > SAFE_DIST) {
-                    mostViableDir = tarDir_r_temp;
-                    break;
-                }
-
-                tarDir_r_temp = toPInPI(tarDir_r - M_PI / 10 * i);
-                distToObstacle_temp = brain->distToObstacle(tarDir_r_temp);
-                if (distToObstacle_temp > SAFE_DIST) {
-                    mostViableDir = tarDir_r_temp;
-                    break;
-                }
-            }
-
-            if (distToObstacle < SAFE_DIST) {
-                // brain->log->log("debug/freekick_position", rerun::TextLog(format(
-                //     "shot range: %.2f, SAFE_DIST: %.2f",
-                //     distToObstacle, SAFE_DIST
-                // )));
+            if (!std::isfinite(avoidAngle) || selectedClearance < 0.20) {
                 vx = 0.0;
-                vy = mostViableDir == tarDir_r ? 0.0 : (mostViableDir - tarDir_r > 0 ? 0.2 : -0.2); // 向最可行的方向侧移
-                vtheta = tarDir_r; // 转向目标方向, 关注障碍物
+                vy = 0.0;
+                const double rate = std::min(
+                    std::max(0.0, brain->get_parameter("obstacle_avoidance.blocked_recovery_turn_rate").as_double()),
+                    std::max(0.0, vthetaLimit));
+                vtheta = rate;
+            } else {
+                const double preferredSpeed = std::max(
+                    0.0, brain->get_parameter("obstacle_avoidance.robot_avoidance_speed").as_double());
+                const double reverseSpeed = std::max(
+                    0.0, brain->get_parameter("obstacle_avoidance.robot_avoidance_reverse_speed").as_double());
+                const double maximumSpeed = std::cos(avoidAngle) < 0.0
+                    ? std::min(preferredSpeed, reverseSpeed)
+                    : preferredSpeed;
+                const double minimumVy = std::min({configuredMinimumVy, avoidanceVyLimit, maximumSpeed});
+                const double minimumSpeed = std::max(
+                    0.0, brain->get_parameter("obstacle_avoidance.robot_avoidance_min_speed").as_double());
+                const double clearance = plan.direct
+                    ? std::max(0.25, std::min(safeDist, 0.60))
+                    : std::max(0.0, plan.minimumClearance);
+                const double avoidSpeed = robot_path_planner_policy::velocityForPath(
+                    avoidAngle, std::max(0.0, vxLimit), avoidanceVyLimit, range,
+                    clearance, maximumSpeed, minimumSpeed, minimumVy);
+                const auto limitedVelocity = robot_path_planner_policy::limitVelocityMagnitude(
+                    {avoidSpeed * std::cos(avoidAngle), avoidSpeed * std::sin(avoidAngle)},
+                    maximumSpeed);
+                vx = limitedVelocity.x;
+                vy = limitedVelocity.y;
+                vtheta = 0.0;
+                const double selectedSide = std::fabs(std::sin(avoidAngle)) > 0.05
+                    ? std::copysign(1.0, std::sin(avoidAngle))
+                    : plan.avoidanceSide;
+                if (std::fabs(selectedSide) > 0.1) {
+                    if (std::fabs(_move3AvoidSide) <= 0.1 || _move3AvoidSide * selectedSide < 0.0) {
+                        _move3AvoidUntil = now + rclcpp::Duration::from_seconds(lockMsecs / 1000.0);
+                    }
+                    _move3AvoidSide = selectedSide;
+                }
+            }
+        } else {
+            _move3AvoidActive = false;
+            _move3AvoidSide = 0.0;
+        }
+    } else {
+        _move3AvoidActive = false;
+        _move3AvoidSide = 0.0;
+    }
+
+    if (!avoidanceCommand) {
+        if (_move3LongRange) {
+            if (fabs(tarDir_r) > turnThreshold) {
+                vx = 0.0;
+                vy = 0.0;
+                vtheta = tarDir_r;
+            } else {
+                vx = cap(range, vxLimit, -vxLimit);
+                vy = 0.0;
+                vtheta = tarDir_r;
+            }
+        } else {
+            vx = range * cos(tarDir_r);
+            vy = range * sin(tarDir_r);
+            vtheta = toPInPI(ttheta - faceDir);
+            if (fabs(vx) < xTolerance && fabs(vy) < yTolerance && fabs(vtheta) < thetaTolerance) {
+                vx = 0.0;
+                vy = 0.0;
+                vtheta = 0.0;
             }
         }
     }
 
     vx = cap(vx, vxLimit, -vxLimit);
-    vy = cap(vy, vyLimit, -vyLimit);
-    vtheta = cap(vtheta, vthetaLimit, -vthetaLimit); 
+    vy = cap(vy, avoidanceCommand ? avoidanceVyLimit : vyLimit, -(avoidanceCommand ? avoidanceVyLimit : vyLimit));
+    vtheta = cap(vtheta, vthetaLimit, -vthetaLimit);
     return setVelocity(vx, vy, vtheta);
 }
 

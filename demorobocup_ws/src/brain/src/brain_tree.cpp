@@ -1,6 +1,13 @@
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
-#include <memory> 
+#include <memory>
+#include <mutex>
+#include <optional>
+#include "assist_strategy_policy.h"
+#include "ball_search_policy.h"
+#include "freekick_policy.h"
 #include "brain_tree.h"
 #include "brain.h"
 #include "goalkeeper/bt_helpers.h"
@@ -24,6 +31,514 @@ constexpr int kVisionKickBadPoseMaxTicks = 3;
 constexpr double kVisionKickHeadScanPitch = 0.4;
 constexpr double kVisionKickHeadDownPitch = 0.7;
 constexpr double kVisionKickHeadCommandIntervalMs = 100.0;
+
+struct AssistPoint {
+    double x = 0.0;
+    double y = 0.0;
+};
+
+AssistPoint operator+(const AssistPoint &lhs, const AssistPoint &rhs)
+{
+    return {lhs.x + rhs.x, lhs.y + rhs.y};
+}
+
+AssistPoint operator-(const AssistPoint &lhs, const AssistPoint &rhs)
+{
+    return {lhs.x - rhs.x, lhs.y - rhs.y};
+}
+
+AssistPoint operator*(const AssistPoint &point, double scale)
+{
+    return {point.x * scale, point.y * scale};
+}
+
+double assistPointNorm(const AssistPoint &point)
+{
+    return std::hypot(point.x, point.y);
+}
+
+AssistPoint assistNormalizedOr(const AssistPoint &point,
+                               const AssistPoint &fallback = {1.0, 0.0})
+{
+    const double length = assistPointNorm(point);
+    if (length < 1e-6 || !std::isfinite(length)) return fallback;
+    return point * (1.0 / length);
+}
+
+double assistCross(const AssistPoint &a, const AssistPoint &b)
+{
+    return a.x * b.y - a.y * b.x;
+}
+
+AssistPoint closestPointOnSegment(const AssistPoint &point,
+                                  const AssistPoint &start,
+                                  const AssistPoint &end)
+{
+    const AssistPoint segment = end - start;
+    const double lengthSquared = segment.x * segment.x + segment.y * segment.y;
+    if (lengthSquared < 1e-9) return start;
+    const AssistPoint relative = point - start;
+    const double t = std::clamp(
+        (relative.x * segment.x + relative.y * segment.y) / lengthSquared,
+        0.0,
+        1.0);
+    return start + segment * t;
+}
+
+double assistPointSegmentDistance(const AssistPoint &point,
+                                  const AssistPoint &start,
+                                  const AssistPoint &end)
+{
+    return assistPointNorm(point - closestPointOnSegment(point, start, end));
+}
+
+int assistOrientation(const AssistPoint &a, const AssistPoint &b,
+                      const AssistPoint &c)
+{
+    const double value = assistCross(b - a, c - a);
+    if (std::fabs(value) < 1e-8) return 0;
+    return value > 0.0 ? 1 : -1;
+}
+
+bool assistSegmentsIntersect(const AssistPoint &a0, const AssistPoint &a1,
+                             const AssistPoint &b0, const AssistPoint &b1)
+{
+    const int o1 = assistOrientation(a0, a1, b0);
+    const int o2 = assistOrientation(a0, a1, b1);
+    const int o3 = assistOrientation(b0, b1, a0);
+    const int o4 = assistOrientation(b0, b1, a1);
+    if (o1 != o2 && o3 != o4) return true;
+    if (o1 == 0 && assistPointSegmentDistance(b0, a0, a1) < 1e-6) return true;
+    if (o2 == 0 && assistPointSegmentDistance(b1, a0, a1) < 1e-6) return true;
+    if (o3 == 0 && assistPointSegmentDistance(a0, b0, b1) < 1e-6) return true;
+    if (o4 == 0 && assistPointSegmentDistance(a1, b0, b1) < 1e-6) return true;
+    return false;
+}
+
+double assistSegmentDistance(const AssistPoint &a0, const AssistPoint &a1,
+                             const AssistPoint &b0, const AssistPoint &b1)
+{
+    if (assistSegmentsIntersect(a0, a1, b0, b1)) return 0.0;
+    return std::min({
+        assistPointSegmentDistance(a0, b0, b1),
+        assistPointSegmentDistance(a1, b0, b1),
+        assistPointSegmentDistance(b0, a0, a1),
+        assistPointSegmentDistance(b1, a0, a1),
+    });
+}
+
+Pose2D clampAssistWaypoint(Pose2D waypoint, const FieldDimensions &field)
+{
+    waypoint.x = std::clamp(
+        waypoint.x,
+        -field.length / 2.0 + 0.8,
+        field.length / 2.0 - 0.8);
+    waypoint.y = std::clamp(
+        waypoint.y,
+        -field.width / 2.0 + 0.8,
+        field.width / 2.0 - 0.8);
+    return waypoint;
+}
+
+struct ProtectedLane {
+    AssistPoint start;
+    AssistPoint end;
+    double radius = 0.0;
+};
+
+bool segmentSafelyClearsLane(const AssistPoint &start,
+                             const AssistPoint &end,
+                             const ProtectedLane &lane)
+{
+    const double startDistance = assistPointSegmentDistance(
+        start, lane.start, lane.end);
+    const double endDistance = assistPointSegmentDistance(
+        end, lane.start, lane.end);
+    if (endDistance < lane.radius) return false;
+
+    if (startDistance < lane.radius) {
+        if (endDistance <= startDistance + 0.05) return false;
+        const AssistPoint closest = closestPointOnSegment(
+            start, lane.start, lane.end);
+        const AssistPoint outward = start - closest;
+        const AssistPoint movement = end - start;
+        if (assistPointNorm(outward) > 1e-4) {
+            if (outward.x * movement.x + outward.y * movement.y <= 0.0) {
+                return false;
+            }
+        } else {
+            const AssistPoint laneVector = lane.end - lane.start;
+            const double laneLength = assistPointNorm(laneVector);
+            const AssistPoint axis = assistNormalizedOr(laneVector);
+            const AssistPoint moveUnit = assistNormalizedOr(movement);
+            const double projection = laneLength > 1e-6
+                ? std::clamp(
+                    ((start.x - lane.start.x) * axis.x +
+                     (start.y - lane.start.y) * axis.y) / laneLength,
+                    0.0,
+                    1.0)
+                : 0.5;
+            const double axialMotion =
+                moveUnit.x * axis.x + moveUnit.y * axis.y;
+            const double lateralMotion = std::fabs(
+                assistCross(axis, moveUnit));
+            const bool exitsPastStart =
+                projection < 0.05 && axialMotion < -0.25;
+            const bool exitsPastEnd =
+                projection > 0.95 && axialMotion > 0.25;
+            if (!exitsPastStart && !exitsPastEnd && lateralMotion < 0.5) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    return assistSegmentDistance(
+        start, end, lane.start, lane.end) >= lane.radius;
+}
+
+bool pathSafelyClearsLanes(const AssistPoint &start,
+                           const AssistPoint &end,
+                           const vector<ProtectedLane> &lanes)
+{
+    return std::all_of(
+        lanes.begin(), lanes.end(),
+        [&](const ProtectedLane &lane) {
+            return segmentSafelyClearsLane(start, end, lane);
+        });
+}
+
+bool pointSafelyClearsLanes(const AssistPoint &point,
+                            const vector<ProtectedLane> &lanes,
+                            double margin = 0.0)
+{
+    return std::all_of(
+        lanes.begin(), lanes.end(),
+        [&](const ProtectedLane &lane) {
+            return assistPointSegmentDistance(
+                point, lane.start, lane.end) >= lane.radius + margin;
+        });
+}
+
+std::optional<Pose2D> findNearestLegalAssistTarget(
+    const Pose2D &desiredTarget,
+    const vector<ProtectedLane> &lanes,
+    const AssistPoint &kickAxis,
+    const AssistPoint &ballPoint,
+    int preferredSide,
+    const FieldDimensions &field)
+{
+    constexpr double targetMargin = 0.12;
+    const AssistPoint desiredPoint{desiredTarget.x, desiredTarget.y};
+    if (pointSafelyClearsLanes(desiredPoint, lanes, targetMargin)) {
+        return desiredTarget;
+    }
+
+    const AssistPoint referenceAxis = assistNormalizedOr(kickAxis);
+    std::optional<Pose2D> bestTarget;
+    double bestScore = std::numeric_limits<double>::infinity();
+    auto considerCandidate = [&](const AssistPoint &rawPoint) {
+        Pose2D candidate = clampAssistWaypoint(
+            {rawPoint.x, rawPoint.y, desiredTarget.theta}, field);
+        const AssistPoint candidatePoint{candidate.x, candidate.y};
+        if (!pointSafelyClearsLanes(
+                candidatePoint, lanes, targetMargin)) {
+            return;
+        }
+        const double sideValue = assistCross(
+            referenceAxis, candidatePoint - ballPoint);
+        const int side = std::fabs(sideValue) < 1e-6
+            ? 0
+            : (sideValue > 0.0 ? 1 : -1);
+        const double score = assistPointNorm(candidatePoint - desiredPoint) +
+            (preferredSide != 0 && side != 0 && side != preferredSide
+                ? 0.03
+                : 0.0);
+        if (score < bestScore) {
+            bestScore = score;
+            bestTarget = candidate;
+        }
+    };
+
+    for (const ProtectedLane &lane : lanes) {
+        const AssistPoint axis = assistNormalizedOr(
+            lane.end - lane.start, referenceAxis);
+        const AssistPoint normal{-axis.y, axis.x};
+        const AssistPoint closest = closestPointOnSegment(
+            desiredPoint, lane.start, lane.end);
+        const AssistPoint radial = desiredPoint - closest;
+        const double clearance = lane.radius + targetMargin;
+        if (assistPointNorm(radial) > 1e-6) {
+            considerCandidate(
+                closest + assistNormalizedOr(radial) * clearance);
+        }
+        considerCandidate(closest + normal * clearance);
+        considerCandidate(closest - normal * clearance);
+        considerCandidate(lane.start - axis * clearance);
+        considerCandidate(lane.end + axis * clearance);
+    }
+
+    constexpr int angleSamples = 32;
+    constexpr double radialStep = 0.2;
+    constexpr double maxSearchRadius = 4.0;
+    for (double radius = radialStep;
+         radius <= maxSearchRadius + 1e-6;
+         radius += radialStep) {
+        for (int i = 0; i < angleSamples; i++) {
+            const double angle =
+                2.0 * M_PI * static_cast<double>(i) / angleSamples;
+            considerCandidate({
+                desiredPoint.x + std::cos(angle) * radius,
+                desiredPoint.y + std::sin(angle) * radius,
+            });
+        }
+    }
+    return bestTarget;
+}
+
+struct LaneWaypointChoice {
+    Pose2D waypoint;
+    int kickSide = 0;
+};
+
+std::optional<LaneWaypointChoice> chooseLaneWaypoint(
+    const Pose2D &robot,
+    const Pose2D &target,
+    const vector<ProtectedLane> &lanes,
+    const AssistPoint &kickAxis,
+    const AssistPoint &ballPoint,
+    double margin,
+    int preferredSide,
+    int failureCount,
+    const FieldDimensions &field)
+{
+    const AssistPoint robotPoint{robot.x, robot.y};
+    const AssistPoint targetPoint{target.x, target.y};
+    const AssistPoint referenceAxis = assistNormalizedOr(kickAxis);
+
+    std::optional<LaneWaypointChoice> bestChoice;
+    std::optional<LaneWaypointChoice> bestPreferredChoice;
+    double bestScore = std::numeric_limits<double>::infinity();
+    double bestPreferredScore = std::numeric_limits<double>::infinity();
+    const int boundedFailureCount = std::clamp(failureCount, 0, 6);
+    const double failureExpansion = 0.35 * boundedFailureCount;
+    const std::array<double, 4> extraClearances{0.0, 0.6, 1.2, 1.8};
+    for (const ProtectedLane &sourceLane : lanes) {
+        if (segmentSafelyClearsLane(
+                robotPoint, targetPoint, sourceLane)) {
+            continue;
+        }
+        const AssistPoint axis = assistNormalizedOr(
+            sourceLane.end - sourceLane.start, referenceAxis);
+        const AssistPoint normal{-axis.y, axis.x};
+        for (double extraClearance : extraClearances) {
+            const double clearance = sourceLane.radius + margin +
+                failureExpansion + extraClearance;
+            const AssistPoint midpoint =
+                (robotPoint + targetPoint) * 0.5;
+            const std::array<AssistPoint, 5> waypointBases{
+                closestPointOnSegment(
+                    robotPoint, sourceLane.start, sourceLane.end),
+                closestPointOnSegment(
+                    targetPoint, sourceLane.start, sourceLane.end),
+                closestPointOnSegment(
+                    midpoint, sourceLane.start, sourceLane.end),
+                sourceLane.start - axis * clearance,
+                sourceLane.end + axis * clearance,
+            };
+            for (int side : {-1, 1}) {
+                for (const AssistPoint &base : waypointBases) {
+                    const AssistPoint point =
+                        base + normal * (side * clearance);
+                    Pose2D waypoint = clampAssistWaypoint(
+                        {point.x, point.y, 0.0}, field);
+                    const AssistPoint waypointPoint{waypoint.x, waypoint.y};
+                    if (!pointSafelyClearsLanes(
+                            waypointPoint, lanes, 0.02) ||
+                        !pathSafelyClearsLanes(
+                            robotPoint, waypointPoint, lanes) ||
+                        !pathSafelyClearsLanes(
+                            waypointPoint, targetPoint, lanes)) {
+                        continue;
+                    }
+
+                    const double kickSideValue = assistCross(
+                        referenceAxis, waypointPoint - ballPoint);
+                    const int kickSide = std::fabs(kickSideValue) < 1e-6
+                        ? side
+                        : (kickSideValue > 0.0 ? 1 : -1);
+                    const double boundaryClearance = std::min(
+                        field.width / 2.0 - std::fabs(waypoint.y),
+                        field.length / 2.0 - std::fabs(waypoint.x));
+                    const double sidePenalty =
+                        preferredSide != 0 && kickSide != preferredSide
+                        ? 5.0
+                        : 0.0;
+                    const double score =
+                        std::hypot(robot.x - waypoint.x, robot.y - waypoint.y) +
+                        std::hypot(target.x - waypoint.x, target.y - waypoint.y) +
+                        (boundaryClearance < 1.0 ? 10.0 : 0.0) +
+                        sidePenalty +
+                        0.1 * extraClearance;
+                    waypoint.theta = std::atan2(
+                        targetPoint.y - waypoint.y,
+                        targetPoint.x - waypoint.x);
+                    const LaneWaypointChoice choice{waypoint, kickSide};
+                    if (score < bestScore) {
+                        bestScore = score;
+                        bestChoice = choice;
+                    }
+                    if (preferredSide != 0 && kickSide == preferredSide &&
+                        score < bestPreferredScore) {
+                        bestPreferredScore = score;
+                        bestPreferredChoice = choice;
+                    }
+                }
+            }
+        }
+    }
+    if (failureCount > 0 && bestPreferredChoice.has_value()) {
+        return bestPreferredChoice;
+    }
+    return bestChoice;
+}
+
+struct BallSearchRuntime {
+    ball_search_policy::SetPlay setPlay = ball_search_policy::SetPlay::None;
+    bool ourSetPlay = false;
+    bool anyFreshTeammateSeesBall = false;
+    int searcherIndex = 0;
+    int searcherCount = 1;
+};
+
+BallSearchRuntime getBallSearchRuntime(Brain *brain)
+{
+    BallSearchRuntime runtime;
+    if (brain->data->realGameSubState == "GOAL_KICK") {
+        runtime.setPlay = ball_search_policy::SetPlay::GoalKick;
+    } else if (brain->data->realGameSubState == "CORNER_KICK") {
+        runtime.setPlay = ball_search_policy::SetPlay::CornerKick;
+    }
+    runtime.ourSetPlay =
+        brain->tree->getEntry<bool>("gc_is_sub_state_kickoff_side");
+
+    const auto teamStatuses = brain->data->snapshotTeamStatuses();
+    const int assignedGoalkeeperId = brain->data->activeGoaliePlayerId;
+    const double packetTimeoutMs = std::max(
+        100.0,
+        brain->get_parameter(
+            "strategy.cooperation.tactical_packet_timeout_ms").as_double());
+    const int playerCount = std::clamp(
+        brain->config->numOfPlayers, 1, HL_MAX_NUM_PLAYERS);
+    const int selfId = brain->config->playerId;
+    std::vector<int> searcherIds;
+    for (int index = 0; index < playerCount; ++index) {
+        const int playerId = index + 1;
+        if (playerId == selfId) {
+            if (brain->data->penalty[index] == PENALTY_NONE &&
+                playerId != assignedGoalkeeperId &&
+                brain->tree->getEntry<string>("player_role") == "striker") {
+                searcherIds.push_back(playerId);
+            }
+            continue;
+        }
+
+        const TMStatus &status = teamStatuses[index];
+        const bool freshAndAlive =
+            brain->data->penalty[index] == PENALTY_NONE &&
+            status.isAlive &&
+            brain->monotonicElapsedMs(status.timeLastCom) <= packetTimeoutMs;
+        if (!freshAndAlive) continue;
+        if (status.ballDetected) runtime.anyFreshTeammateSeesBall = true;
+        if (playerId != assignedGoalkeeperId && status.role == "striker") {
+            searcherIds.push_back(playerId);
+        }
+    }
+
+    runtime.searcherCount = std::max(1, static_cast<int>(searcherIds.size()));
+    const auto self = std::find(
+        searcherIds.begin(), searcherIds.end(), selfId);
+    runtime.searcherIndex = self == searcherIds.end()
+        ? 0
+        : static_cast<int>(std::distance(searcherIds.begin(), self));
+    return runtime;
+}
+
+std::vector<Pose2D> makeRobotBallSearchPlan(
+    Brain *brain,
+    const BallSearchRuntime &runtime)
+{
+    const FieldDimensions &field = brain->config->fieldDimensions;
+    ball_search_policy::Context context;
+    context.field = {
+        field.length,
+        field.width,
+        field.penaltyAreaLength,
+        field.penaltyAreaWidth,
+        field.goalAreaLength,
+        field.goalAreaWidth,
+    };
+    context.setPlay = runtime.setPlay;
+    context.ourSetPlay = runtime.ourSetPlay;
+    context.searcherIndex = runtime.searcherIndex;
+    context.searcherCount = runtime.searcherCount;
+
+    const double maxObservationAgeSeconds = std::max(
+        0.0,
+        brain->get_parameter(
+            "strategy.search.last_observation_max_age_secs").as_double());
+    context.prioritizeLastObservation = runtime.searcherIndex == 0;
+    context.lastObservationValid =
+        brain->data->ballEverDetected &&
+        std::isfinite(brain->data->ball.posToField.x) &&
+        std::isfinite(brain->data->ball.posToField.y) &&
+        brain->monotonicElapsedMs(brain->data->ball.timePoint) <=
+            maxObservationAgeSeconds * 1000.0;
+    context.lastObservation = {
+        brain->data->ball.posToField.x,
+        brain->data->ball.posToField.y,
+    };
+
+    std::vector<Pose2D> result;
+    const auto policyPlan = ball_search_policy::makePlan(context);
+    result.reserve(policyPlan.size());
+    for (const auto &waypoint : policyPlan) {
+        result.push_back({waypoint.x, waypoint.y, waypoint.theta});
+    }
+    return result;
+}
+
+bool ballSearchMotionAllowed(Brain *brain)
+{
+    const string gameState =
+        brain->tree->getEntry<string>("gc_game_state");
+    if (!gameState.empty() && gameState != "PLAY") return false;
+    const bool waitingForOpponent =
+        brain->tree->getEntry<bool>("wait_for_opponent_kickoff");
+    const bool safeOpponentSetPlaySearch =
+        waitingForOpponent &&
+        !brain->tree->getEntry<bool>("gc_is_sub_state_kickoff_side") &&
+        (brain->data->realGameSubState == "GOAL_KICK" ||
+         brain->data->realGameSubState == "CORNER_KICK");
+    if (brain->tree->getEntry<string>("gc_game_sub_state") == "STOP" ||
+        (waitingForOpponent && !safeOpponentSetPlaySearch) ||
+        brain->tree->getEntry<bool>("gc_is_under_penalty") ||
+        brain->tree->getEntry<string>("player_role") != "striker") {
+        return false;
+    }
+
+    const int selfIndex = brain->config->playerId - 1;
+    if (selfIndex < 0 || selfIndex >= HL_MAX_NUM_PLAYERS ||
+        brain->data->penalty[selfIndex] != PENALTY_NONE) {
+        return false;
+    }
+    if (!gameState.empty() &&
+        !brain->config->useMujocoLocalization &&
+        !brain->tree->getEntry<bool>("odom_calibrated")) {
+        return false;
+    }
+    return brain->data->recoveryState == RobotRecoveryState::IS_READY;
+}
 
 double visualKickRealBallHoldMs(Brain *brain)
 {
@@ -630,15 +1145,92 @@ NodeStatus Chase::tick()
     }
 
     target_r = brain->data->field2robot(target_f);
+    const auto now = brain->monotonicNow();
     double targetDir = atan2(target_r.y, target_r.x);
     double distToObstacle = brain->distToObstacle(targetDir);
-    if (avoidObstacle && distToObstacle < oaSafeDist) {
-        auto avoidDir = brain->calcAvoidDir(targetDir, oaSafeDist);
-        const double speed = 0.5;
-        vx = speed * cos(avoidDir);
-        vy = speed * sin(avoidDir);
-        vtheta = ballYaw;
+    const double robotPathClearance = std::max(
+        0.0, brain->get_parameter("obstacle_avoidance.robot_path_clearance").as_double());
+    const double lockMsecs = std::max(
+        0.0, brain->get_parameter("obstacle_avoidance.avoidance_direction_lock_msecs").as_double());
+    const double configuredMinimumVy = std::max(
+        0.0, brain->get_parameter("obstacle_avoidance.robot_avoidance_min_vy").as_double());
+    const double avoidanceVyLimit = std::min(
+        std::max(0.0, brain->config->vyLimit),
+        std::max(std::max(0.0, vyLimit), configuredMinimumVy));
+    const bool preferPreviousSide = _avoidActive && std::fabs(_avoidSide) > 0.1;
+    const bool hardLockActive = preferPreviousSide &&
+        _avoidUntil.nanoseconds() > 0 &&
+        _avoidUntil.get_clock_type() == now.get_clock_type() &&
+        now.nanoseconds() < _avoidUntil.nanoseconds();
+    auto robotPlan = brain->planRobotPath(
+        target_r.x, target_r.y, robotPathClearance,
+        _avoidSide, preferPreviousSide, hardLockActive);
+    if (hardLockActive && !robotPlan.direct && !robotPlan.hasPath) {
+        robotPlan = brain->planRobotPath(
+            target_r.x, target_r.y, robotPathClearance,
+            _avoidSide, true, false);
+    }
+
+    bool avoidanceCommand = false;
+    if (avoidObstacle && !goalieV2 &&
+        (!robotPlan.direct || distToObstacle < std::min(oaSafeDist, std::hypot(target_r.x, target_r.y) + 0.15))) {
+        _avoidActive = true;
+        avoidanceCommand = true;
+        double avoidDir = (!robotPlan.direct && robotPlan.hasPath)
+            ? std::atan2(robotPlan.waypoint.y, robotPlan.waypoint.x)
+            : brain->calcAvoidDir(targetDir, oaSafeDist);
+        const bool visualPathSafe = robotPlan.direct || robotPlan.escapingOverlap ||
+            (robotPlan.hasPath && robotPlan.minimumClearance >= -0.01);
+        double selectedClearance = robotPlan.escapingOverlap
+            ? brain->distToDepthObstacle(avoidDir)
+            : brain->distToObstacle(avoidDir);
+        if (!visualPathSafe || selectedClearance < 0.20) {
+            avoidDir = brain->calcAvoidDir(targetDir, oaSafeDist);
+            selectedClearance = brain->distToObstacle(avoidDir);
+        }
+        if (!std::isfinite(avoidDir) || selectedClearance < 0.20) {
+            vx = 0.0;
+            vy = 0.0;
+            const double rate = std::min(
+                std::max(0.0, brain->get_parameter("obstacle_avoidance.blocked_recovery_turn_rate").as_double()),
+                std::max(0.0, vthetaLimit));
+            vtheta = rate;
+        } else {
+            const double preferredSpeed = std::max(
+                0.0, brain->get_parameter("obstacle_avoidance.robot_avoidance_speed").as_double());
+            const double reverseSpeed = std::max(
+                0.0, brain->get_parameter("obstacle_avoidance.robot_avoidance_reverse_speed").as_double());
+            const double maximumSpeed = std::cos(avoidDir) < 0.0
+                ? std::min(preferredSpeed, reverseSpeed)
+                : preferredSpeed;
+            const double minimumVy = std::min({configuredMinimumVy, avoidanceVyLimit, maximumSpeed});
+            const double minimumSpeed = std::max(
+                0.0, brain->get_parameter("obstacle_avoidance.robot_avoidance_min_speed").as_double());
+            const double clearance = robotPlan.direct
+                ? std::max(0.25, std::min(oaSafeDist, 0.60))
+                : std::max(0.0, robotPlan.minimumClearance);
+            const double speed = robot_path_planner_policy::velocityForPath(
+                avoidDir, std::max(0.0, vxLimit), avoidanceVyLimit,
+                std::hypot(target_r.x, target_r.y), clearance,
+                maximumSpeed, minimumSpeed, minimumVy);
+            const auto limitedVelocity = robot_path_planner_policy::limitVelocityMagnitude(
+                {speed * std::cos(avoidDir), speed * std::sin(avoidDir)}, maximumSpeed);
+            vx = limitedVelocity.x;
+            vy = limitedVelocity.y;
+            vtheta = ballYaw;
+            const double selectedSide = std::fabs(std::sin(avoidDir)) > 0.05
+                ? std::copysign(1.0, std::sin(avoidDir))
+                : robotPlan.avoidanceSide;
+            if (std::fabs(selectedSide) > 0.1) {
+                if (std::fabs(_avoidSide) <= 0.1 || _avoidSide * selectedSide < 0.0) {
+                    _avoidUntil = now + rclcpp::Duration::from_seconds(lockMsecs / 1000.0);
+                }
+                _avoidSide = selectedSide;
+            }
+        }
     } else {
+        _avoidActive = false;
+        _avoidSide = 0.0;
         vx = min(vxLimit, ballRange);
         vy = 0;
         vtheta = targetDir;
@@ -647,7 +1239,7 @@ NodeStatus Chase::tick()
     }
 
     vx = cap(vx, vxLimit, -vxLimit);
-    vy = cap(vy, vyLimit, -vyLimit);
+    vy = cap(vy, avoidanceCommand ? avoidanceVyLimit : vyLimit, -(avoidanceCommand ? avoidanceVyLimit : vyLimit));
     vtheta = cap(vtheta, vthetaLimit, -vthetaLimit);
 
     brain->client->setVelocity(vx, vy, vtheta);
@@ -1179,159 +1771,387 @@ NodeStatus Assist::tick() {
 
     double distTolerance = getInput<double>("dist_tolerance").value();
     double thetaTolerance = getInput<double>("theta_tolerance").value();
-    double distToGoalline = getInput<double>("dist_to_goalline").value();
+    double vxLimit = 0.8, vyLimit = 0.4;
+    getInput("vx_limit", vxLimit);
+    getInput("vy_limit", vyLimit);
+    bool avoidObstacle = true;
+    brain->get_parameter("strategy.cooperation.assist_avoid_obstacles", avoidObstacle);
 
-    auto fd = brain->config->fieldDimensions;
-    auto ballPos = brain->data->ball.posToField;
-    auto robotPose = brain->data->robotPoseToField;
-    Pose2D targetPose = {0.0, 0.0, 0.0};
+    const auto fd = brain->config->fieldDimensions;
+    const auto robotPose = brain->data->robotPoseToField;
 
-    const double ownGoalX = -fd.length / 2.0;
-    const double oppGoalX = fd.length / 2.0;
-    const int rank = brain->data->tmMyCostRank;
-
-    // 重新计算“仅前锋”的到球成本排名，避免守门员的 cost 占掉一个接应名额。
-    // rank 0 是当前主攻手，rank 1/2 是前场接应，rank 3 负责中场保护。
-    int strikerCostRank = 0;
-    const int selfIdx = brain->config->playerId - 1;
-    for (int i = 0; i < HL_MAX_NUM_PLAYERS; ++i) {
-        if (i == selfIdx) {
-            continue;
-        }
-        const auto &status = brain->data->tmStatus[i];
-        if (status.isAlive
-            && status.role == "striker"
-            && status.cost < brain->data->tmMyCost) {
-            ++strikerCostRank;
-        }
-    }
-    const bool aggressiveAssist =
-        brain->data->liveCount >= 3 && ballPos.x > 0.0;
-
-    // 我方角球/门球开球期间：只让 rank 0 上前开球（走 StrikerDecide 的 chase/kick 分支，
-    // 不会进入这里），其余机器人原地待命、面向球，仅在挡住开球通道时才让位。
+    // 保留我方角球/门球开球时的原有让位站位逻辑
     const bool isCornerOrGoalKickAttack =
         brain->data->isFreekickKickingOff
         && (brain->data->realGameSubState == "CORNER_KICK"
             || brain->data->realGameSubState == "GOAL_KICK");
-
-    auto calcBlockLineY = [&](double targetX) {
-        const double denom = ballPos.x - ownGoalX;
-        if (fabs(denom) < 1e-6) {
-            return 0.0;
-        }
-        return ballPos.y * (targetX - ownGoalX) / denom;
-    };
-
     if (isCornerOrGoalKickAttack) {
-        targetPose = calcSetPlayStandPose(brain, robotPose, ballPos);
-        log(format("corner/goal kick stand, rank=%d", rank));
-    } else if (aggressiveAssist) {
-        if (strikerCostRank <= 2) {
-            // 主攻手以外的前两名进入对方半场，形成前后错开的两条接应线。
-            const bool firstSupport = strikerCostRank <= 1;
-            targetPose.x = max(
-                firstSupport ? 0.8 : 0.5,
-                ballPos.x - (firstSupport ? 2.0 : 3.5));
-            targetPose.y = calcBlockLineY(targetPose.x)
-                + (firstSupport ? 1.5 : -1.5);
-            log(format(
-                "aggressive support: strikerCostRank=%d target=(%.2f, %.2f)",
-                strikerCostRank,
-                targetPose.x,
-                targetPose.y));
-        } else {
-            // 最后一名前锋留在中线附近，防止所有场上机器人同时压到前场。
-            targetPose.x = min(-0.5, ballPos.x - 4.0);
-            targetPose.y = calcBlockLineY(targetPose.x);
-            log(format(
-                "midfield cover: strikerCostRank=%d target=(%.2f, %.2f)",
-                strikerCostRank,
-                targetPose.x,
-                targetPose.y));
-        }
-    // rank 0 在 Assist 状态下是异常情况（通常是只剩我自己或切换瞬间），这里退化为 rank 1 逻辑.
-    } else if (brain->data->tmMyCostRank == 0) {
-        // Bug 修复：当没有队友在线（或我是 cost 最低的）时，也需要计算防守位置
-        // 这种情况发生在：队友被罚下，但我仍然处于 Assist 状态
-        targetPose.x = ballPos.x - 2.0;
-        targetPose.x = max(targetPose.x, - fd.length / 2.0 + distToGoalline); // 不要太接近底线
-        targetPose.y = ballPos.y * (targetPose.x + fd.length / 2.0) / (ballPos.x + fd.length / 2.0); // 可以挡住球的位置
-        log("tmMyCostRank == 0, using default assist position");
-    } else if (brain->data->tmMyCostRank == 1) {
-        targetPose.x = ballPos.x - 2.0;
-        targetPose.x = max(targetPose.x, - fd.length / 2.0 + distToGoalline); // 不要太接近底线
-        targetPose.y = ballPos.y * (targetPose.x + fd.length / 2.0) / (ballPos.x + fd.length / 2.0); // 可以挡住球的位置
-    } else if (brain->data->tmMyCostRank == 2) {  //todo 之后的assist时候的tmMyCostRank不考虑守门员的cost
-        // targetPose.x = ballPos.x - 2.0;
-        // targetPose.x = max(targetPose.x, - fd.length / 2.0 + distToGoalline); // 不要太接近底线
-        // targetPose.y = ballPos.y * (targetPose.x + fd.length / 2.0) / (ballPos.x + fd.length / 2.0); // 可以挡住球的位置
-        targetPose.x = -fd.length / 2.0 + fd.penaltyAreaLength + 1;
-        if (targetPose.x > ballPos.x) targetPose.x = ballPos.x - 1.0;
-        targetPose.y = ballPos.y * (targetPose.x + fd.length / 2.0) / (ballPos.x + fd.length / 2.0); // 可以挡住球的位置
-    } else if (brain->data->tmMyCostRank == 3) {
-        targetPose.x = -fd.length / 2.0 + fd.penaltyAreaLength;
-        if (targetPose.x > ballPos.x) targetPose.x = ballPos.x - 0.5;
-        targetPose.y = ballPos.y * (targetPose.x + fd.length / 2.0) / (ballPos.x + fd.length / 2.0); // 可以挡住球的位置
-    } else {
-        // tmMyCostRank >= 4 的情况，使用默认防守位置
-        targetPose.x = -fd.length / 2.0 + fd.penaltyDist;
-        if (targetPose.x > ballPos.x) targetPose.x = ballPos.x - 0.5;
-        targetPose.y = ballPos.y * (targetPose.x + fd.length / 2.0) / (ballPos.x + fd.length / 2.0);
-        log(format("tmMyCostRank = %d, using fallback position", brain->data->tmMyCostRank));
-    }
-
-    if (isCornerOrGoalKickAttack) {
-        // 角球/门球时 rank>=1 允许贴近对方底线原地待命，不套用下方防守拦截线的禁区裁剪。
+        const auto ballPos = brain->data->ball.posToField;
+        Pose2D targetPose = calcSetPlayStandPose(brain, robotPose, ballPos);
+        const double ownGoalX = -fd.length / 2.0;
+        const double oppGoalX = fd.length / 2.0;
         targetPose.x = cap(targetPose.x, oppGoalX - 0.3, ownGoalX + 0.3);
         targetPose.y = cap(targetPose.y, fd.width / 2.0 - 0.3, -fd.width / 2.0 + 0.3);
-    } else {
-        // 场地约束：防止辅助位冲出边界或压到对方禁区深处.
-        targetPose.x = cap(targetPose.x, oppGoalX - fd.penaltyAreaLength - 0.2, ownGoalX + distToGoalline);
-        targetPose.y = cap(targetPose.y, fd.width / 2.0 - 0.7, -fd.width / 2.0 + 0.7);
-    }
-
-    double dist = norm(targetPose.x - robotPose.x, targetPose.y - robotPose.y);
-    if ( // 认为到达了目标位置
-        dist < distTolerance
-        && fabs(brain->data->ball.yawToRobot) < thetaTolerance
-    ) {
-        brain->client->setVelocity(0, 0, 0);
+        const double dist = norm(targetPose.x - robotPose.x, targetPose.y - robotPose.y);
+        if (dist < distTolerance && fabs(brain->data->ball.yawToRobot) < thetaTolerance) {
+            brain->client->setVelocity(0, 0, 0);
+            return NodeStatus::SUCCESS;
+        }
+        brain->client->moveToPoseOnField3(
+            targetPose.x, targetPose.y, targetPose.theta,
+            1.5, 0.6, vxLimit, vyLimit, brain->config->vthetaLimit,
+            0.2, 0.2, thetaTolerance, avoidObstacle);
         return NodeStatus::SUCCESS;
     }
 
-    double vx, vy, vtheta;
-    auto targetPose_r = brain->data->field2robot(targetPose);
-    double targetDir = atan2(targetPose_r.y, targetPose_r.x);
-    double distToObstacle = brain->distToObstacle(targetDir);
+    std::unique_lock<std::mutex> cooperationLock(brain->data->cooperationMutex);
 
-    bool avoidObstacle;
-    brain->get_parameter("obstacle_avoidance.avoid_during_chase", avoidObstacle);
-    double oaSafeDist;
-    brain->get_parameter("obstacle_avoidance.chase_ao_safe_dist", oaSafeDist);
-
-    if (avoidObstacle && distToObstacle < oaSafeDist) {
-        log("avoid obstacle");
-        auto avoidDir = brain->calcAvoidDir(targetDir, oaSafeDist);
-        const double speed = 0.5;
-        vx = speed * cos(avoidDir);
-        vy = speed * sin(avoidDir);
-        vtheta = brain->data->ball.yawToRobot;
-    } else {
-        vx = targetPose_r.x;
-        vy = targetPose_r.y;
-        vtheta = brain->data->ball.yawToRobot * 2.0; // 后面的乘数越大, 转身越快
+    const FreeKickPlanState freeKickPlan = brain->data->freeKickPlan;
+    const bool movingToIndirectReceivePoint =
+        freeKickPlan.ourRestart &&
+        freeKickPlan.type == freekick_policy::Type::Indirect &&
+        (freeKickPlan.phase == freekick_policy::Phase::Released ||
+         freeKickPlan.phase == freekick_policy::Phase::FirstTouchKicking) &&
+        freeKickPlan.receiverId == brain->config->playerId;
+    if (movingToIndirectReceivePoint) {
+        Pose2D receiveTarget{
+            freeKickPlan.passTarget.x,
+            freeKickPlan.passTarget.y,
+            std::atan2(
+                freeKickPlan.ballSnapshot.y - freeKickPlan.passTarget.y,
+                freeKickPlan.ballSnapshot.x - freeKickPlan.passTarget.x),
+        };
+        const double receiveDistance = std::hypot(
+            receiveTarget.x - robotPose.x,
+            receiveTarget.y - robotPose.y);
+        const double receiveAngleError = std::fabs(toPInPI(
+            receiveTarget.theta - robotPose.theta));
+        cooperationLock.unlock();
+        if (receiveDistance < distTolerance && receiveAngleError < thetaTolerance) {
+            brain->client->setVelocity(0.0, 0.0, 0.0);
+            return NodeStatus::SUCCESS;
+        }
+        brain->client->moveToPoseOnField3(
+            receiveTarget.x, receiveTarget.y, receiveTarget.theta,
+            1.5, 0.6, vxLimit, vyLimit, brain->config->vthetaLimit,
+            0.2, 0.2, thetaTolerance, avoidObstacle);
+        return NodeStatus::SUCCESS;
     }
 
+    if (!brain->data->tmAssistTargetValid ||
+        brain->data->tmMyAssistSlot == AssistSlot::UNASSIGNED) {
+        cooperationLock.unlock();
+        brain->client->setVelocity(0.0, 0.0, 0.0);
+        log("no valid semantic assist slot");
+        return NodeStatus::SUCCESS;
+    }
 
-    double vxLimit, vyLimit;
-    getInput("vx_limit", vxLimit);
-    getInput("vy_limit", vyLimit);
-    vx = cap(vx, vxLimit, -0.25);     // 进一步限速, 不允许后退速度过快.
-    vy = cap(vy, vyLimit, -vyLimit);     // 进一步限速
-     
+    const auto ballPos = brain->data->tmFormationBall;
+    const Pose2D slotTarget = brain->data->tmAssistTarget;
+    const Pose2D leaderPose = brain->data->tmFormationLeaderPose;
+    double leaderKickDir = brain->data->tmFormationKickDir;
+    if (!std::isfinite(leaderKickDir)) leaderKickDir = 0.0;
 
-    brain->client->setVelocity(vx, vy, vtheta, false, false, false);
+    const AssistPoint robotPoint{robotPose.x, robotPose.y};
+    const AssistPoint ballPoint{ballPos.x, ballPos.y};
+    const AssistPoint leaderPoint{leaderPose.x, leaderPose.y};
+    const AssistPoint kickUnit{std::cos(leaderKickDir), std::sin(leaderKickDir)};
+    const AssistPoint kickNormal{-kickUnit.y, kickUnit.x};
+    const AssistPoint kickEnd = ballPoint + kickUnit * 4.5;
+    vector<ProtectedLane> protectedLanes{
+        {ballPoint - kickUnit * 0.05, ballPoint + kickUnit * 0.05, 1.3},
+        {leaderPoint, ballPoint, 0.9},
+        {ballPoint, kickEnd, 0.85},
+    };
+
+    const double teammatePositionClearance = std::max(
+        0.0,
+        brain->get_parameter(
+            "strategy.cooperation.assist_teammate_position_clearance").as_double());
+    const double teammatePathClearance = std::max(
+        0.0,
+        brain->get_parameter(
+            "strategy.cooperation.assist_teammate_path_clearance").as_double());
+    const double tacticalPacketTimeoutMs = std::max(
+        100.0,
+        brain->get_parameter(
+            "strategy.cooperation.tactical_packet_timeout_ms").as_double());
+    const auto teamStatuses = brain->data->snapshotTeamStatuses();
+    const auto myPolicySlot = static_cast<assist_strategy_policy::Slot>(
+        static_cast<std::size_t>(brain->data->tmMyAssistSlot));
+    const bool myYielding =
+        brain->data->tmAssistPhase == AssistPhase::YIELD_LANE;
+    const int selfId = brain->config->playerId;
+    for (int teammateIdx = 0; teammateIdx < HL_MAX_NUM_PLAYERS; ++teammateIdx) {
+        const int teammateId = teammateIdx + 1;
+        if (teammateId == selfId) continue;
+        const TMStatus &status = teamStatuses[teammateIdx];
+        if (brain->data->penalty[teammateIdx] != PENALTY_NONE ||
+            !status.isAlive || status.role != "striker" ||
+            brain->monotonicElapsedMs(status.timeLastCom) > tacticalPacketTimeoutMs) {
+            continue;
+        }
+        const auto teammatePolicySlot = static_cast<assist_strategy_policy::Slot>(
+            static_cast<std::size_t>(brain->data->tmAssistSlots[teammateIdx]));
+        if (!assist_strategy_policy::teammateHasRightOfWay(
+                myPolicySlot, myYielding, selfId,
+                teammatePolicySlot, false, teammateId)) {
+            continue;
+        }
+        const AssistPoint teammatePoint{
+            status.robotPoseToField.x, status.robotPoseToField.y};
+        if (!std::isfinite(teammatePoint.x) || !std::isfinite(teammatePoint.y)) {
+            continue;
+        }
+        protectedLanes.push_back({teammatePoint, teammatePoint, teammatePositionClearance});
+        if (static_cast<int>(teammatePolicySlot) != 0) {
+            const auto targets = assist_strategy_policy::calculateTargets(
+                4, {ballPos.x, ballPos.y}, brain->data->tmFormationShadowSide,
+                {fd.length, fd.width, fd.penaltyAreaLength, fd.goalAreaLength});
+            const auto &tTarget = targets[static_cast<std::size_t>(teammatePolicySlot)];
+            const AssistPoint teammateTarget{tTarget.x, tTarget.y};
+            if (assistPointNorm(teammateTarget - teammatePoint) > 0.05) {
+                protectedLanes.push_back({teammatePoint, teammateTarget, teammatePathClearance});
+            }
+        }
+    }
+
+    const double configuredYieldTimeoutMs = std::max(
+        0.0,
+        brain->get_parameter("strategy.cooperation.assist_yield_timeout_ms").as_double());
+    const double waypointLockMs = std::max(
+        0.0,
+        brain->get_parameter("strategy.cooperation.assist_waypoint_lock_ms").as_double());
+    const double waypointTtlMs = std::max(
+        waypointLockMs,
+        brain->get_parameter("strategy.cooperation.assist_waypoint_ttl_ms").as_double());
+    const double waypointNoProgressMs = std::max(
+        100.0,
+        brain->get_parameter("strategy.cooperation.assist_waypoint_no_progress_ms").as_double());
+    const auto nowMono = brain->monotonicNow();
+
+    bool yielding = brain->data->tmAssistPhase == AssistPhase::YIELD_LANE;
+    Pose2D navigationTarget = slotTarget;
+    if (yielding) {
+        const int side = brain->data->tmAssistYieldSide == 0
+            ? (selfId % 2 == 0 ? 1 : -1)
+            : brain->data->tmAssistYieldSide;
+        const AssistPoint yieldPoint =
+            ballPoint - kickUnit * 1.0 + kickNormal * (side * 1.8);
+        navigationTarget = clampAssistWaypoint(
+            {
+                yieldPoint.x,
+                yieldPoint.y,
+                std::atan2(ballPos.y - yieldPoint.y, ballPos.x - yieldPoint.x),
+            },
+            fd);
+        constexpr double yieldClearanceMargin = 0.12;
+        if (pointSafelyClearsLanes(robotPoint, protectedLanes, yieldClearanceMargin)) {
+            brain->data->tmAssistPhase = AssistPhase::TRANSIT_SLOT;
+            brain->data->tmAssistPhaseChangedAt = nowMono;
+            brain->data->tmAssistYieldTimeoutMs = 0.0;
+            brain->data->tmAssistYieldRouteExtended = false;
+            brain->data->tmAssistWaypointValid = false;
+            navigationTarget = slotTarget;
+            yielding = false;
+            log("former leader cleared every protected lane");
+        }
+    }
+
+    int targetPreferredSide = brain->data->tmAssistYieldSide;
+    if (targetPreferredSide == 0) {
+        const double robotSide = assistCross(kickUnit, robotPoint - ballPoint);
+        targetPreferredSide = std::fabs(robotSide) > 1e-6
+            ? (robotSide > 0.0 ? 1 : -1)
+            : (selfId % 2 == 0 ? 1 : -1);
+    }
+    auto findLegalNavigationTarget = [&](const Pose2D &requestedTarget) {
+        return findNearestLegalAssistTarget(
+            requestedTarget, protectedLanes, kickUnit, ballPoint,
+            targetPreferredSide, fd);
+    };
+    Pose2D requestedNavigationTarget = navigationTarget;
+    auto legalNavigationTarget = findLegalNavigationTarget(requestedNavigationTarget);
+
+    if (yielding) {
+        const Pose2D timeoutTarget = legalNavigationTarget.has_value()
+            ? *legalNavigationTarget
+            : requestedNavigationTarget;
+        const double yieldDistance = std::hypot(
+            robotPose.x - timeoutTarget.x, robotPose.y - timeoutTarget.y);
+        if (!(brain->data->tmAssistYieldTimeoutMs > 0.0) ||
+            !std::isfinite(brain->data->tmAssistYieldTimeoutMs)) {
+            brain->data->tmAssistPhaseChangedAt = nowMono;
+            brain->data->tmAssistYieldRouteExtended = false;
+            brain->data->tmAssistYieldTimeoutMs =
+                assist_strategy_policy::yieldTimeoutMsecs(
+                    yieldDistance, 0.5, configuredYieldTimeoutMs);
+        }
+        if (brain->monotonicElapsedMs(brain->data->tmAssistPhaseChangedAt) >=
+            brain->data->tmAssistYieldTimeoutMs) {
+            brain->data->tmAssistPhase = AssistPhase::TRANSIT_SLOT;
+            brain->data->tmAssistPhaseChangedAt = nowMono;
+            brain->data->tmAssistYieldTimeoutMs = 0.0;
+            brain->data->tmAssistYieldRouteExtended = false;
+            brain->data->tmAssistWaypointValid = false;
+            requestedNavigationTarget = slotTarget;
+            legalNavigationTarget = findLegalNavigationTarget(requestedNavigationTarget);
+            yielding = false;
+            log("former leader yield timed out; protected routing remains active");
+        }
+    }
+
+    if (!legalNavigationTarget.has_value()) {
+        brain->data->tmAssistWaypointValid = false;
+        brain->data->tmAssistWaypointFailureCount =
+            std::min(brain->data->tmAssistWaypointFailureCount, 11) + 1;
+        brain->data->tmAssistYieldSide = -targetPreferredSide;
+        cooperationLock.unlock();
+        brain->client->setVelocity(0.0, 0.0, 0.0);
+        log("no legal temporary assist target; holding position");
+        return NodeStatus::SUCCESS;
+    }
+    navigationTarget = *legalNavigationTarget;
+
+    const AssistPoint navigationPoint{navigationTarget.x, navigationTarget.y};
+    const double navigationDistance = assistPointNorm(navigationPoint - robotPoint);
+    if (!yielding &&
+        brain->data->tmAssistPhase == AssistPhase::HOLD &&
+        navigationDistance > distTolerance * 1.5) {
+        brain->data->tmAssistPhase = AssistPhase::TRANSIT_SLOT;
+        brain->data->tmAssistPhaseChangedAt = nowMono;
+        brain->data->tmAssistYieldTimeoutMs = 0.0;
+        brain->data->tmAssistYieldRouteExtended = false;
+    }
+
+    const bool directPathSafe = pathSafelyClearsLanes(
+        robotPoint, navigationPoint, protectedLanes);
+    if (brain->data->tmAssistWaypointValid) {
+        const Pose2D waypoint = brain->data->tmAssistWaypoint;
+        const AssistPoint waypointPoint{waypoint.x, waypoint.y};
+        const double waypointDistance = std::hypot(
+            robotPose.x - waypoint.x, robotPose.y - waypoint.y);
+        if (waypointDistance + 0.05 < brain->data->tmAssistWaypointBestDistance) {
+            brain->data->tmAssistWaypointBestDistance = waypointDistance;
+            brain->data->tmAssistWaypointLastProgressAt = nowMono;
+        }
+        const bool waypointExpired =
+            brain->monotonicElapsedMs(brain->data->tmAssistWaypointLockedAt) >= waypointTtlMs;
+        const bool waypointStalled =
+            brain->monotonicElapsedMs(brain->data->tmAssistWaypointLockedAt) >= waypointLockMs &&
+            brain->monotonicElapsedMs(brain->data->tmAssistWaypointLastProgressAt) >= waypointNoProgressMs;
+        const bool waypointStillSafe =
+            pathSafelyClearsLanes(robotPoint, waypointPoint, protectedLanes) &&
+            pathSafelyClearsLanes(waypointPoint, navigationPoint, protectedLanes);
+        if (directPathSafe) {
+            brain->data->tmAssistWaypointValid = false;
+            if (!yielding) {
+                brain->data->tmAssistWaypointFailureCount = 0;
+                brain->data->tmAssistYieldSide = 0;
+            }
+        } else if (waypointExpired || waypointStalled || !waypointStillSafe) {
+            brain->data->tmAssistWaypointValid = false;
+            brain->data->tmAssistWaypointFailureCount =
+                std::min(brain->data->tmAssistWaypointFailureCount, 11) + 1;
+            brain->data->tmAssistYieldSide = brain->data->tmAssistYieldSide == 0
+                ? (selfId % 2 == 0 ? -1 : 1)
+                : -brain->data->tmAssistYieldSide;
+        }
+    }
+
+    bool pathBlockedWithoutWaypoint = false;
+    if (!brain->data->tmAssistWaypointValid && !directPathSafe) {
+        int preferredSide = brain->data->tmAssistYieldSide;
+        if (preferredSide == 0) {
+            const double robotSide = assistCross(kickUnit, robotPoint - ballPoint);
+            preferredSide = std::fabs(robotSide) > 1e-6
+                ? (robotSide > 0.0 ? 1 : -1)
+                : (selfId % 2 == 0 ? 1 : -1);
+        }
+        const auto waypointChoice = chooseLaneWaypoint(
+            robotPose, navigationTarget, protectedLanes, kickUnit, ballPoint,
+            0.6, preferredSide, brain->data->tmAssistWaypointFailureCount, fd);
+        if (waypointChoice.has_value()) {
+            brain->data->tmAssistWaypoint = waypointChoice->waypoint;
+            brain->data->tmAssistYieldSide = waypointChoice->kickSide;
+            brain->data->tmAssistWaypointValid = true;
+            brain->data->tmAssistWaypointLockedAt = nowMono;
+            brain->data->tmAssistWaypointLastProgressAt = nowMono;
+            brain->data->tmAssistWaypointBestDistance = std::hypot(
+                robotPose.x - brain->data->tmAssistWaypoint.x,
+                robotPose.y - brain->data->tmAssistWaypoint.y);
+            if (!yielding && brain->data->tmAssistPhase == AssistPhase::HOLD) {
+                brain->data->tmAssistPhase = AssistPhase::TRANSIT_SLOT;
+                brain->data->tmAssistPhaseChangedAt = nowMono;
+                brain->data->tmAssistYieldTimeoutMs = 0.0;
+                brain->data->tmAssistYieldRouteExtended = false;
+            }
+            if (yielding && !brain->data->tmAssistYieldRouteExtended) {
+                const double remainingRouteDistance =
+                    brain->data->tmAssistWaypointBestDistance +
+                    std::hypot(
+                        navigationTarget.x - brain->data->tmAssistWaypoint.x,
+                        navigationTarget.y - brain->data->tmAssistWaypoint.y);
+                const double extendedTimeoutMs =
+                    brain->monotonicElapsedMs(brain->data->tmAssistPhaseChangedAt) +
+                    assist_strategy_policy::yieldTimeoutMsecs(remainingRouteDistance, 0.5, 0.0);
+                brain->data->tmAssistYieldTimeoutMs = std::max(
+                    brain->data->tmAssistYieldTimeoutMs, extendedTimeoutMs);
+                brain->data->tmAssistYieldRouteExtended = true;
+            }
+        } else {
+            pathBlockedWithoutWaypoint = true;
+            brain->data->tmAssistWaypointFailureCount =
+                std::min(brain->data->tmAssistWaypointFailureCount, 11) + 1;
+            brain->data->tmAssistYieldSide = -preferredSide;
+        }
+    } else if (!brain->data->tmAssistWaypointValid && directPathSafe && !yielding) {
+        brain->data->tmAssistWaypointFailureCount = 0;
+        brain->data->tmAssistYieldSide = 0;
+    }
+
+    Pose2D movementTarget = brain->data->tmAssistWaypointValid
+        ? brain->data->tmAssistWaypoint
+        : navigationTarget;
+    movementTarget.theta = std::atan2(
+        ballPos.y - movementTarget.y, ballPos.x - movementTarget.x);
+
+    const double targetAngleError = std::fabs(toPInPI(
+        navigationTarget.theta - robotPose.theta));
+    const bool slotReached =
+        !yielding &&
+        !brain->data->tmAssistWaypointValid &&
+        !pathBlockedWithoutWaypoint &&
+        navigationDistance < distTolerance &&
+        targetAngleError < thetaTolerance;
+    if (slotReached) {
+        brain->data->tmAssistPhase = AssistPhase::HOLD;
+        brain->data->tmAssistPhaseChangedAt = nowMono;
+        brain->data->tmAssistYieldTimeoutMs = 0.0;
+        brain->data->tmAssistYieldRouteExtended = false;
+    }
+
+    const bool waypointValidForLog = brain->data->tmAssistWaypointValid;
+    const AssistSlot slotForLog = brain->data->tmMyAssistSlot;
+    const AssistPhase phaseForLog = brain->data->tmAssistPhase;
+    cooperationLock.unlock();
+
+    if (slotReached || pathBlockedWithoutWaypoint) {
+        brain->client->setVelocity(0.0, 0.0, 0.0);
+        return NodeStatus::SUCCESS;
+    }
+
+    brain->client->moveToPoseOnField3(
+        movementTarget.x, movementTarget.y, movementTarget.theta,
+        1.5, 0.6, vxLimit, vyLimit, brain->config->vthetaLimit,
+        0.2, 0.2, thetaTolerance, avoidObstacle);
+    log(format(
+        "slot=%s phase=%s target=(%.2f, %.2f) waypoint=%d",
+        assistSlotName(slotForLog),
+        assistPhaseName(phaseForLog),
+        slotTarget.x,
+        slotTarget.y,
+        waypointValidForLog ? 1 : 0));
     return NodeStatus::SUCCESS;
 }
 
@@ -1506,7 +2326,29 @@ NodeStatus CalcKickDir::tick()
     double nextKickDir = shootDir;
     auto color = 0x00FF00FF;
 
-    if (
+    FreeKickPlanState freeKickPlanSnapshot{};
+    {
+        std::lock_guard<std::mutex> cooperationLock(brain->data->cooperationMutex);
+        freeKickPlanSnapshot = brain->data->freeKickPlan;
+    }
+    const bool indirectFirstTouchPass =
+        freeKickPlanSnapshot.ourRestart &&
+        freeKickPlanSnapshot.type == freekick_policy::Type::Indirect &&
+        (freeKickPlanSnapshot.phase == freekick_policy::Phase::Released ||
+         freeKickPlanSnapshot.phase == freekick_policy::Phase::FirstTouchKicking) &&
+        freeKickPlanSnapshot.kickerId == brain->config->playerId &&
+        freeKickPlanSnapshot.receiverId > 0;
+
+    if (indirectFirstTouchPass) {
+        nextKickType = "cross";
+        color = 0xFF00FFFF;
+        nextKickDir = kick_geometry::directionToTarget(
+            bPos.x, bPos.y,
+            freeKickPlanSnapshot.passTarget.x,
+            freeKickPlanSnapshot.passTarget.y,
+            shootDir);
+    }
+    else if (
         brain->data->realGameSubState == "CORNER_KICK"
         && brain->data->isFreekickKickingOff
     ) {
@@ -1709,8 +2551,14 @@ NodeStatus StrikerDecide::tick() {
 
     string newDecision;
     auto color = 0xFFFFFFFF; // for log
+    const bool freeKickExecActive = brain->isFreeKickExecutionActive();
+    const bool freeKickPlannedActor = brain->isFreeKickPlannedActor();
+    const bool fallenInVisualKickZone = brain->hasFallenRobotInVisualKickZone();
     const bool nearBallVisualKick =
         enableAutoVisualKick &&
+        !fallenInVisualKickZone &&
+        freekick_policy::visualKickContextAllowed(
+            freeKickExecActive, freeKickPlannedActor, true) &&
         !brain->tree->getEntry<bool>("ball_out") &&
         visualKickDirectionReady &&
         visualKickNearRealBall(brain);
@@ -1734,8 +2582,10 @@ NodeStatus StrikerDecide::tick() {
     }
     else if (
         enableAutoVisualKick &&
-        brain->data->tmImLead &&
-        brain->data->tmMyCostRank == 0 &&
+        !fallenInVisualKickZone &&
+        freekick_policy::visualKickContextAllowed(
+            freeKickExecActive, freeKickPlannedActor,
+            brain->data->tmImLead && brain->data->tmMyCostRank == 0) &&
         !brain->tree->getEntry<bool>("ball_out") &&
         !brain->data->lose_ball &&
         !powerShootPossible &&
@@ -2110,6 +2960,7 @@ NodeStatus Kick::onStart()
 
     // 初始化 Node
     _startTime = brain->monotonicNow();
+    brain->notifyFreeKickStarted();
     const bool goalieV2 = brain->goalkeeper && brain->goalkeeper->isV2GoalkeeperActive();
     const bool enableStabilize = goalieV2
         ? brain->goalkeeper->config().kickDefaultEnableStabilize
@@ -2235,6 +3086,7 @@ NodeStatus Kick::onRunning()
             : getInput<double>("speed_limit").value();
         msecs = msecs + brain->data->ball.range / std::max(0.1, speed) * 1000;
         if (brain->msecsSince(_startTime) > msecs) { // 完成踢球动作
+            brain->notifyFreeKickCompleted();
             brain->client->setVelocity(0, 0, 0);
             return NodeStatus::SUCCESS;
         }
@@ -2269,6 +3121,16 @@ NodeStatus RLVisionKick::onStart()
 {
     if (brain->goalkeeper && brain->goalkeeper->isV2GoalkeeperActive() &&
         !brain->goalkeeper->state().skills.visualKickAvailable) {
+        return NodeStatus::SUCCESS;
+    }
+    GameObject fallenRobot;
+    if (brain->isFallenRobotVisualKickExitEnabled() &&
+        brain->hasFallenRobotInVisualKickZone(&fallenRobot)) {
+        brain->client->requestFallenRobotAvoidance();
+        brain->data->tmImInVisualKick = false;
+        brain->client->robocupWalk();
+        brain->client->setVelocity(0.0, 0.0, 0.0, false, false, false);
+        recordExitTime();
         return NodeStatus::SUCCESS;
     }
     const string goalieMode = brain->tree->getEntry<string>("goalie_mode");
@@ -2348,6 +3210,14 @@ NodeStatus RLVisionKick::onRunning()
         stepDecelerate();
         return NodeStatus::RUNNING;
     };
+
+    GameObject fallenRobot;
+    if (brain->isFallenRobotVisualKickExitEnabled() &&
+        brain->hasFallenRobotInVisualKickZone(&fallenRobot)) {
+        brain->client->requestFallenRobotAvoidance();
+        return beginExit(format("fallen robot at range=%.2f yaw=%.2f",
+                                fallenRobot.range, fallenRobot.yawToRobot));
+    }
 
     if (brain->data->shouldExitRLVisionKick) {
         logExit("exit visual kick immediately: recovery requested");
@@ -2682,60 +3552,178 @@ void StandStill::onHalted()
 
 NodeStatus RobotFindBall::onStart()
 {
-    auto log = [=](string msg) {
-        // brain->log->setTimeNow();
-        // brain->log->log("debug/RobotFindBall", rerun::TextLog(msg));
-    };
-    log("RobotFindBall onStart");
-
-    if (brain->data->ballDetected)
+    if (brain->data->ballDetected ||
+        brain->tree->getEntry<bool>("ball_location_known") ||
+        brain->tree->getEntry<bool>("tm_ball_pos_reliable"))
     {
         brain->client->setVelocity(0, 0, 0);
         return NodeStatus::SUCCESS;
     }
-    _turnDir = brain->data->ball.yawToRobot > 0 ? 1.0 : -1.0;
+
+    _turnDir = brain->data->ball.yawToRobot >= 0.0 ? 1.0 : -1.0;
+    _phase = Phase::InitialSweep;
+    _phaseStartTime = brain->monotonicNow();
+    _waypointIndex = 0;
+
+    const BallSearchRuntime runtime = getBallSearchRuntime(brain);
+    _setPlayKind = static_cast<int>(runtime.setPlay);
+    _ourSetPlay = runtime.ourSetPlay;
+    _searcherIndex = runtime.searcherIndex;
+    _searcherCount = runtime.searcherCount;
+    _waypoints = makeRobotBallSearchPlan(brain, runtime);
 
     return NodeStatus::RUNNING;
 }
 
 NodeStatus RobotFindBall::onRunning()
 {
-    auto log = [=](string msg) {
-        // brain->log->setTimeNow();
-        // brain->log->log("debug/RobotFindBall", rerun::TextLog(msg));
-    };
-    log("RobotFindBall onRunning");
-
-    if (brain->data->ballDetected)
+    if (brain->data->ballDetected ||
+        brain->tree->getEntry<bool>("ball_location_known") ||
+        brain->tree->getEntry<bool>("tm_ball_pos_reliable"))
     {
         brain->client->setVelocity(0, 0, 0);
         return NodeStatus::SUCCESS;
     }
 
-    double vyawLimit;
+    double vyawLimit = 0.8;
     getInput("vyaw_limit", vyawLimit);
+    const double configuredVthetaLimit = std::max(
+        0.0,
+        brain->get_parameter("strategy.search.vtheta_limit").as_double());
+    vyawLimit = std::min(std::fabs(vyawLimit), configuredVthetaLimit);
 
-    double vx = 0;
-    double vy = 0;
-    double vtheta = 0;
-    if (brain->data->ball.range < 0.3)
-    { // 记忆中的球位置太近了, 后退一点
-      // vx = cap(-brain->data->ball.posToRobot.x, 0.2, -0.2);
-      // vy = cap(-brain->data->ball.posToRobot.y, 0.2, -0.2);
+    // 守门员只原地扫描，不离开门前区域
+    if (brain->tree->getEntry<string>("player_role") == "goal_keeper")
+    {
+        brain->client->setVelocity(0, 0, vyawLimit * _turnDir);
+        return NodeStatus::RUNNING;
     }
-    // vtheta = _turnDir > 0 ? vyawLimit : -vyawLimit;
-    brain->client->setVelocity(0, 0, vyawLimit * _turnDir);
+
+    const BallSearchRuntime runtime = getBallSearchRuntime(brain);
+    const int setPlayKind = static_cast<int>(runtime.setPlay);
+    if (setPlayKind != _setPlayKind ||
+        runtime.ourSetPlay != _ourSetPlay ||
+        runtime.searcherIndex != _searcherIndex ||
+        runtime.searcherCount != _searcherCount)
+    {
+        _setPlayKind = setPlayKind;
+        _ourSetPlay = runtime.ourSetPlay;
+        _searcherIndex = runtime.searcherIndex;
+        _searcherCount = runtime.searcherCount;
+        _waypoints = makeRobotBallSearchPlan(brain, runtime);
+        _waypointIndex = 0;
+        _phase = Phase::InitialSweep;
+        _phaseStartTime = brain->monotonicNow();
+    }
+
+    if (!ballSearchMotionAllowed(brain))
+    {
+        brain->client->setVelocity(0, 0, 0);
+        return NodeStatus::RUNNING;
+    }
+
+    if (runtime.anyFreshTeammateSeesBall)
+    {
+        _phase = Phase::InitialSweep;
+        _phaseStartTime = brain->monotonicNow();
+        brain->client->setVelocity(0, 0, vyawLimit * _turnDir);
+        return NodeStatus::RUNNING;
+    }
+
+    const double initialSweepMs = 1000.0 * std::max(
+        0.0,
+        brain->get_parameter("strategy.search.initial_spin_secs").as_double());
+    const double waypointSweepMs = 1000.0 * std::max(
+        0.0,
+        brain->get_parameter("strategy.search.waypoint_scan_secs").as_double());
+    const double waypointTimeoutMs = 1000.0 * std::max(
+        1.0,
+        brain->get_parameter("strategy.search.waypoint_timeout_secs").as_double());
+    const double arrivalTolerance = std::max(
+        0.2,
+        brain->get_parameter("strategy.search.arrival_tolerance").as_double());
+
+    if (_phase == Phase::InitialSweep)
+    {
+        if (brain->monotonicElapsedMs(_phaseStartTime) < initialSweepMs ||
+            _waypoints.empty())
+        {
+            brain->client->setVelocity(0, 0, vyawLimit * _turnDir);
+            return NodeStatus::RUNNING;
+        }
+        _phase = Phase::Transit;
+        _phaseStartTime = brain->monotonicNow();
+    }
+
+    if (_waypoints.empty())
+    {
+        brain->client->setVelocity(0, 0, vyawLimit * _turnDir);
+        return NodeStatus::RUNNING;
+    }
+    _waypointIndex %= _waypoints.size();
+
+    if (_phase == Phase::WaypointSweep)
+    {
+        if (brain->monotonicElapsedMs(_phaseStartTime) < waypointSweepMs)
+        {
+            brain->client->setVelocity(0, 0, vyawLimit * _turnDir);
+            return NodeStatus::RUNNING;
+        }
+        _waypointIndex = (_waypointIndex + 1) % _waypoints.size();
+        _turnDir *= -1.0;
+        _phase = Phase::Transit;
+        _phaseStartTime = brain->monotonicNow();
+    }
+
+    if (_phase == Phase::Transit &&
+        brain->monotonicElapsedMs(_phaseStartTime) >= waypointTimeoutMs)
+    {
+        _waypointIndex = (_waypointIndex + 1) % _waypoints.size();
+        _turnDir *= -1.0;
+        _phaseStartTime = brain->monotonicNow();
+    }
+
+    const Pose2D &target = _waypoints[_waypointIndex];
+    const double targetDistance = std::hypot(
+        target.x - brain->data->robotPoseToField.x,
+        target.y - brain->data->robotPoseToField.y);
+    if (targetDistance <= arrivalTolerance)
+    {
+        _phase = Phase::WaypointSweep;
+        _phaseStartTime = brain->monotonicNow();
+        brain->client->setVelocity(0, 0, vyawLimit * _turnDir);
+        return NodeStatus::RUNNING;
+    }
+
+    const double vxLimit = std::max(
+        0.0,
+        brain->get_parameter("strategy.search.vx_limit").as_double());
+    const double vyLimit = std::max(
+        0.0,
+        brain->get_parameter("strategy.search.vy_limit").as_double());
+    brain->client->moveToPoseOnField2(
+        target.x,
+        target.y,
+        target.theta,
+        1.2,
+        0.45,
+        vxLimit,
+        vyLimit,
+        configuredVthetaLimit,
+        arrivalTolerance * 0.6,
+        arrivalTolerance * 0.6,
+        0.6,
+        true);
     return NodeStatus::RUNNING;
 }
 
 void RobotFindBall::onHalted()
 {
-    auto log = [=](string msg) {
-        // brain->log->setTimeNow();
-        // brain->log->log("debug/RobotFindBall", rerun::TextLog(msg));
-    };
-    log("RobotFindBall onHalted");
+    brain->client->setVelocity(0, 0, 0);
     _turnDir = 1.0;
+    _phase = Phase::InitialSweep;
+    _waypoints.clear();
+    _waypointIndex = 0;
 }
 
 NodeStatus CamFastScan::onStart()
@@ -2807,7 +3795,8 @@ NodeStatus TurnOnSpot::onRunning()
 
 NodeStatus SelfLocate::tick()
 {
-    if (brain->config->useMujocoLocalization)
+    if (brain->config->useMujocoLocalization ||
+        brain->isFallLocalizationHoldActive())
         return NodeStatus::SUCCESS;
 
     // ... (保留原文件 SelfLocate::tick 的完整实现) ...
@@ -2820,10 +3809,16 @@ NodeStatus SelfLocate::tick()
         (void)msg;
 #endif
     };
-    double interval = getInput<double>("msecs_interval").value();
-    if (brain->msecsSince(brain->data->lastSuccessfulLocalizeTime) < interval) return NodeStatus::SUCCESS;
-
     string mode = getInput<string>("mode").value();
+    const bool headingRealignMode =
+        mode == "trust_direction" && brain->isPostRecoveryHeadingRealignActive();
+    double interval = getInput<double>("msecs_interval").value();
+    if (!headingRealignMode &&
+        brain->msecsSince(brain->data->lastSuccessfulLocalizeTime) < interval)
+        return NodeStatus::SUCCESS;
+    if (headingRealignMode && !brain->beginPostRecoveryHeadingRealignAttempt())
+        return NodeStatus::SUCCESS;
+
     double xMin, xMax, yMin, yMax, thetaMin, thetaMax; // 结束条件
     auto markers = brain->data->getMarkersForLocator();
 
@@ -2874,13 +3869,20 @@ NodeStatus SelfLocate::tick()
         int msec = static_cast<int>(brain->msecsSince(brain->data->lastSuccessfulLocalizeTime));
         double maxDriftSpeed = 0.1;                       // m/s
         double maxDrift = msec / 1000.0 * maxDriftSpeed; // 在这个时间内, odom 最多漂移了多少距离
+        const double searchSpan = headingRealignMode
+            ? std::max(maxDrift, 1.5)
+            : maxDrift;
+        const double thetaSpan = headingRealignMode
+            ? std::max(M_PI / 180.0,
+                       brain->get_parameter("recovery.heading_realign_max_delta_rad").as_double())
+            : M_PI / 180.0;
 
-        xMin = max(-brain->config->fieldDimensions.length / 2 - 2, brain->data->robotPoseToField.x - maxDrift);
-        xMax = min(brain->config->fieldDimensions.length / 2 + 2, brain->data->robotPoseToField.x + maxDrift);
-        yMin = max(-brain->config->fieldDimensions.width / 2 - 2, brain->data->robotPoseToField.y - maxDrift);
-        yMax = min(brain->config->fieldDimensions.width / 2 + 2, brain->data->robotPoseToField.y + maxDrift);
-        thetaMin = brain->data->robotPoseToField.theta - M_PI / 180;
-        thetaMax = brain->data->robotPoseToField.theta + M_PI / 180;
+        xMin = max(-brain->config->fieldDimensions.length / 2 - 2, brain->data->robotPoseToField.x - searchSpan);
+        xMax = min(brain->config->fieldDimensions.length / 2 + 2, brain->data->robotPoseToField.x + searchSpan);
+        yMin = max(-brain->config->fieldDimensions.width / 2 - 2, brain->data->robotPoseToField.y - searchSpan);
+        yMax = min(brain->config->fieldDimensions.width / 2 + 2, brain->data->robotPoseToField.y + searchSpan);
+        thetaMin = brain->data->robotPoseToField.theta - thetaSpan;
+        thetaMax = brain->data->robotPoseToField.theta + thetaSpan;
     }
     else if (mode == "fall_recovery")
     {
@@ -2939,6 +3941,14 @@ NodeStatus SelfLocate::tick()
     // 定位失败
     if (!res.success)
         return NodeStatus::SUCCESS; // Do not block following nodes.
+
+    if (headingRealignMode) {
+        if (brain->applyPostRecoveryHeadingRealignCandidate(res.pose, res.residual)) {
+            brain->tree->setEntry<bool>("odom_calibrated", true);
+            brain->data->lastSuccessfulLocalizeTime = brain->monotonicNow();
+        }
+        return NodeStatus::SUCCESS;
+    }
 
     // else 定位成功
     // trust_direction/fall_recovery 的约束以当前位姿为中心，其结果也属于
@@ -3240,7 +4250,8 @@ bool SelfLocateLocal::_doubleX() {
 
 NodeStatus SelfLocateLocal::tick()
 {
-    if (brain->config->useMujocoLocalization)
+    if (brain->config->useMujocoLocalization ||
+        brain->isFallLocalizationHoldActive())
         return NodeStatus::SUCCESS;
 
     double interval = getInput<double>("msecs_interval").value();

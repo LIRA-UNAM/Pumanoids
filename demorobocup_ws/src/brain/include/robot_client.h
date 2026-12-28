@@ -51,6 +51,7 @@ public:
      * 
     */
     int setVelocity(double x, double y, double theta, bool applyMinX=true, bool applyMinY=true, bool applyMinTheta=true);
+    void requestFallenRobotAvoidance();
 
     // 在不转向的情况下, 以某个角度和速度移动
     int crabWalk(double angle, double speed);
@@ -152,7 +153,23 @@ private:
     int call(booster_interface::msg::BoosterApiReqMsg msg);
     rclcpp::Publisher<booster_msgs::msg::RpcReqMsg>::SharedPtr publisher;
     Brain *brain;
-    double _vx, _vy, _vtheta;
+    double _vx = 0.0, _vy = 0.0, _vtheta = 0.0;
     rclcpp::Time _lastCmdTime;
     rclcpp::Time _lastNonZeroCmdTime;
+    bool _fallenAvoidanceRequested = false;
+    rclcpp::Time _fallenAvoidanceRequestUntil;
+    double _fallenAvoidanceSide = 0.0;
+    rclcpp::Time _fallenAvoidanceSideLockUntil;
+    double _fallenAvoidanceTargetX = 0.0;
+    double _fallenAvoidanceTargetY = 0.0;
+    bool _fallenAvoidanceTargetValid = false;
+    bool _move2LongRange = true;
+    bool _move2AvoidActive = false;
+    bool _move2Backing = false;
+    double _move2AvoidSide = 0.0;
+    rclcpp::Time _move2AvoidUntil;
+    bool _move3LongRange = true;
+    bool _move3AvoidActive = false;
+    double _move3AvoidSide = 0.0;
+    rclcpp::Time _move3AvoidUntil;
 };

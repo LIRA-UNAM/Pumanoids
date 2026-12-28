@@ -45,6 +45,9 @@ public:
     double rerunLogMaxFileMins;         // 一个 log 文件最长多少分钟, 太长会导致读的时候死机
 
     int rerunLogImgInterval;    // 对应 rerunLog.img_interval 每多少次消息记录一次 log 一次 img, 提升这一值可以减少 log 大小, 提升 log 传输速度.
+    double rerunLogVisualHz = 20.0;     // 对应 rerunLog.visual_hz 2D/3D 可视化通道限频
+    double rerunLogTimeseriesHz = 10.0; // 对应 rerunLog.timeseries_hz 标量时间序列通道限频
+    double rerunLogDebugHz = 5.0;       // 对应 rerunLog.debug_hz 文本调试日志通道限频
     
     string treeFilePath;        // 现在没放在 config.yaml 中了，放在 launch.py 中指定，行为树文件的路径
     // ----------  end config from config.yaml ---------------------------------------------

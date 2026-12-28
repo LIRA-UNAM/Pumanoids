@@ -327,6 +327,9 @@ void BrainConfig::print(ostream &os)
     os << "    logDir = " << rerunLogLogDir << endl;
     os << "    maxFileMinutes = " << rerunLogMaxFileMins << endl;
     os << "    imgInterval = " << rerunLogImgInterval << endl;
+    os << "    visualHz = " << rerunLogVisualHz << endl;
+    os << "    timeseriesHz = " << rerunLogTimeseriesHz << endl;
+    os << "    debugHz = " << rerunLogDebugHz << endl;
     os << "----------------------------------------" << endl;
     os << "Sound:" << endl;
     os << "    enable = " << soundEnable << endl;

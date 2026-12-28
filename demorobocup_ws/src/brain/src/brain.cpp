@@ -12,6 +12,11 @@
 #include <cctype>
 #include <yaml-cpp/yaml.h>  // 添加这一行
 
+#include "assist_strategy_policy.h"
+#include "fall_recovery_policy.h"
+#include "fallen_robot_avoidance_policy.h"
+#include "freekick_policy.h"
+#include "robot_obstacle_policy.h"
 #include "brain.h"
 #include "utils/kick_geometry.h"
 #include "utils/print.h"
@@ -72,6 +77,349 @@ double pitchToGroundObject(double robotHeight, double horizontalRange)
     // hypotenuse. atan2 is therefore the correct geometry and stays defined
     // for a ground object directly below the robot (horizontalRange == 0).
     return std::atan2(robotHeight, horizontalRange);
+}
+
+struct StrategyPoint {
+    double x = 0.0;
+    double y = 0.0;
+};
+
+StrategyPoint operator+(const StrategyPoint &lhs, const StrategyPoint &rhs)
+{
+    return {lhs.x + rhs.x, lhs.y + rhs.y};
+}
+
+StrategyPoint operator-(const StrategyPoint &lhs, const StrategyPoint &rhs)
+{
+    return {lhs.x - rhs.x, lhs.y - rhs.y};
+}
+
+StrategyPoint operator*(const StrategyPoint &point, double scale)
+{
+    return {point.x * scale, point.y * scale};
+}
+
+double strategyNorm(const StrategyPoint &point)
+{
+    return std::hypot(point.x, point.y);
+}
+
+StrategyPoint strategyNormalizedOr(const StrategyPoint &point,
+                                   const StrategyPoint &fallback = {1.0, 0.0})
+{
+    const double length = strategyNorm(point);
+    if (length < 1e-6 || !std::isfinite(length)) return fallback;
+    return point * (1.0 / length);
+}
+
+double strategyCross(const StrategyPoint &a, const StrategyPoint &b)
+{
+    return a.x * b.y - a.y * b.x;
+}
+
+double strategyPointSegmentDistance(const StrategyPoint &point,
+                                    const StrategyPoint &start,
+                                    const StrategyPoint &end)
+{
+    const StrategyPoint segment = end - start;
+    const double lengthSquared = segment.x * segment.x + segment.y * segment.y;
+    if (lengthSquared < 1e-9) return strategyNorm(point - start);
+    const StrategyPoint relative = point - start;
+    const double t = std::clamp(
+        (relative.x * segment.x + relative.y * segment.y) / lengthSquared,
+        0.0,
+        1.0);
+    return strategyNorm(point - (start + segment * t));
+}
+
+int strategyOrientation(const StrategyPoint &a, const StrategyPoint &b,
+                        const StrategyPoint &c)
+{
+    const double value = strategyCross(b - a, c - a);
+    if (std::fabs(value) < 1e-8) return 0;
+    return value > 0.0 ? 1 : -1;
+}
+
+bool strategySegmentsIntersect(const StrategyPoint &a0, const StrategyPoint &a1,
+                               const StrategyPoint &b0, const StrategyPoint &b1)
+{
+    const int o1 = strategyOrientation(a0, a1, b0);
+    const int o2 = strategyOrientation(a0, a1, b1);
+    const int o3 = strategyOrientation(b0, b1, a0);
+    const int o4 = strategyOrientation(b0, b1, a1);
+    if (o1 != o2 && o3 != o4) return true;
+    if (o1 == 0 && strategyPointSegmentDistance(b0, a0, a1) < 1e-6) return true;
+    if (o2 == 0 && strategyPointSegmentDistance(b1, a0, a1) < 1e-6) return true;
+    if (o3 == 0 && strategyPointSegmentDistance(a0, b0, b1) < 1e-6) return true;
+    if (o4 == 0 && strategyPointSegmentDistance(a1, b0, b1) < 1e-6) return true;
+    return false;
+}
+
+double strategySegmentDistance(const StrategyPoint &a0, const StrategyPoint &a1,
+                               const StrategyPoint &b0, const StrategyPoint &b1)
+{
+    if (strategySegmentsIntersect(a0, a1, b0, b1)) return 0.0;
+    return std::min({
+        strategyPointSegmentDistance(a0, b0, b1),
+        strategyPointSegmentDistance(a1, b0, b1),
+        strategyPointSegmentDistance(b0, a0, a1),
+        strategyPointSegmentDistance(b1, a0, a1),
+    });
+}
+
+bool isUsableAssistSlot(AssistSlot slot)
+{
+    return slot >= AssistSlot::COVER_MID &&
+           slot <= AssistSlot::WIDE_OUTLET;
+}
+
+vector<AssistSlot> slotsForAssistCount(size_t count)
+{
+    if (count == 0) return {};
+    if (count == 1) return {AssistSlot::COVER_MID};
+    if (count == 2) return {AssistSlot::COVER_MID, AssistSlot::SHADOW_SUPPORT};
+    if (count == 3) {
+        return {
+            AssistSlot::COVER_MID,
+            AssistSlot::SHADOW_SUPPORT,
+            AssistSlot::ANCHOR_COVER,
+        };
+    }
+    return {
+        AssistSlot::COVER_MID,
+        AssistSlot::SHADOW_SUPPORT,
+        AssistSlot::ANCHOR_COVER,
+        AssistSlot::WIDE_OUTLET,
+    };
+}
+
+StrategyPoint calculateShadowTarget(const Point &ball, int side,
+                                    const FieldDimensions &field)
+{
+    const auto target = assist_strategy_policy::rawShadowTarget(
+        {ball.x, ball.y},
+        side,
+        {
+            field.length,
+            field.width,
+            field.penaltyAreaLength,
+            field.goalAreaLength,
+        });
+    return {target.x, target.y};
+}
+
+int preferredShadowSide(const Point &ball, double leaderKickDir, int leaderId,
+                        const FieldDimensions &field)
+{
+    return assist_strategy_policy::preferredShadowSide(
+        {ball.x, ball.y},
+        leaderKickDir,
+        leaderId,
+        {
+            field.length,
+            field.width,
+            field.penaltyAreaLength,
+            field.goalAreaLength,
+        });
+}
+
+Pose2D calculateAssistSlotTarget(AssistSlot slot, const Point &ball,
+                                 double leaderKickDir, int leaderId,
+                                 int shadowSideOverride,
+                                 size_t assistCount,
+                                 const FieldDimensions &field)
+{
+    const int shadowSide = std::abs(shadowSideOverride) == 1
+        ? shadowSideOverride
+        : preferredShadowSide(ball, leaderKickDir, leaderId, field);
+    const auto targets = assist_strategy_policy::calculateTargets(
+        assistCount,
+        {ball.x, ball.y},
+        shadowSide,
+        {
+            field.length,
+            field.width,
+            field.penaltyAreaLength,
+            field.goalAreaLength,
+        });
+    const auto target = targets[static_cast<size_t>(slot)];
+    return {
+        target.x,
+        target.y,
+        std::atan2(ball.y - target.y, ball.x - target.x),
+    };
+}
+
+double estimateAssistWalkingTime(const Pose2D &robot, const Pose2D &target)
+{
+    const double dxField = target.x - robot.x;
+    const double dyField = target.y - robot.y;
+    const double dx = std::cos(robot.theta) * dxField +
+                      std::sin(robot.theta) * dyField;
+    const double dy = -std::sin(robot.theta) * dxField +
+                       std::cos(robot.theta) * dyField;
+    const double deltaAngle = toPInPI(target.theta - robot.theta);
+
+    constexpr double FORWARD_SPEED = 0.85;
+    constexpr double BACKWARD_SPEED = 0.25;
+    constexpr double STRAFE_SPEED = 0.50;
+    constexpr double TURN_SPEED = 1.25;
+    const double longitudinalTime = dx >= 0.0
+        ? dx / FORWARD_SPEED
+        : -dx / BACKWARD_SPEED;
+    const double omniTime = std::sqrt(
+        longitudinalTime * longitudinalTime +
+        std::pow(dy / STRAFE_SPEED, 2.0) +
+        std::pow(deltaAngle / TURN_SPEED, 2.0));
+
+    const double travelDirection = std::atan2(dy, dx);
+    const double distance = std::hypot(dx, dy);
+    const double turnWalkTurnTime =
+        std::fabs(travelDirection) / TURN_SPEED +
+        distance / FORWARD_SPEED +
+        std::fabs(toPInPI(deltaAngle - travelDirection)) / TURN_SPEED;
+    const double blend = std::clamp((distance - 0.4) / 0.4, 0.0, 1.0);
+    return omniTime * (1.0 - blend) + turnWalkTurnTime * blend;
+}
+
+std::array<AssistSlot, HL_MAX_NUM_PLAYERS> calculateAssistAssignments(
+    const vector<int> &assistantIds,
+    const std::array<AssistSlot, HL_MAX_NUM_PLAYERS> &previousAssignments,
+    int previousOwnerId,
+    int newOwnerId,
+    const std::array<Pose2D, HL_MAX_NUM_PLAYERS> &poses,
+    const Point &ball,
+    const Pose2D &leaderPose,
+    double leaderKickDir,
+    int formationShadowSide,
+    const FieldDimensions &field,
+    double normalSwitchPenalty,
+    double anchorSwitchPenalty,
+    double laneCrossPenalty,
+    double pathCrossPenalty)
+{
+    std::array<AssistSlot, HL_MAX_NUM_PLAYERS> result{};
+    if (assistantIds.empty()) return result;
+
+    const vector<AssistSlot> desiredSlots = slotsForAssistCount(assistantIds.size());
+    vector<int> assignedIds = assistantIds;
+    if (assignedIds.size() > desiredSlots.size()) {
+        assignedIds.resize(desiredSlots.size());
+    }
+
+    vector<AssistSlot> permutation = desiredSlots;
+    std::sort(permutation.begin(), permutation.end(), [](AssistSlot lhs, AssistSlot rhs) {
+        return static_cast<int>(lhs) < static_cast<int>(rhs);
+    });
+    const AssistSlot inheritedSlot =
+        newOwnerId > 0 && newOwnerId <= HL_MAX_NUM_PLAYERS
+        ? previousAssignments[newOwnerId - 1]
+        : AssistSlot::UNASSIGNED;
+    const StrategyPoint ballPoint{ball.x, ball.y};
+    const StrategyPoint leaderPoint{leaderPose.x, leaderPose.y};
+    const StrategyPoint kickEnd{
+        ball.x + 4.5 * std::cos(leaderKickDir),
+        ball.y + 4.5 * std::sin(leaderKickDir),
+    };
+
+    double bestCost = std::numeric_limits<double>::infinity();
+    vector<AssistSlot> bestPermutation = permutation;
+    do {
+        double totalCost = 0.0;
+        vector<Pose2D> targets;
+        targets.reserve(assignedIds.size());
+        for (size_t i = 0; i < assignedIds.size(); ++i) {
+            const int playerId = assignedIds[i];
+            const AssistSlot slot = permutation[i];
+            const Pose2D target = calculateAssistSlotTarget(
+                slot, ball, leaderKickDir, newOwnerId,
+                formationShadowSide, assistantIds.size(), field);
+            targets.push_back(target);
+            const double walkingTime = estimateAssistWalkingTime(
+                poses[playerId - 1], target);
+            totalCost += walkingTime * walkingTime;
+
+            const AssistSlot previous = previousAssignments[playerId - 1];
+            if (isUsableAssistSlot(previous) && previous != slot) {
+                const bool previousStillExists = std::find(
+                    desiredSlots.begin(), desiredSlots.end(), previous) !=
+                    desiredSlots.end();
+                totalCost += previousStillExists ? 1000.0 : normalSwitchPenalty;
+                if (previous == AssistSlot::ANCHOR_COVER ||
+                    slot == AssistSlot::ANCHOR_COVER) {
+                    totalCost += anchorSwitchPenalty;
+                }
+            }
+            if (playerId == previousOwnerId && isUsableAssistSlot(inheritedSlot) &&
+                slot != inheritedSlot) {
+                totalCost += 2000.0;
+            }
+
+            const StrategyPoint start{
+                poses[playerId - 1].x,
+                poses[playerId - 1].y,
+            };
+            const StrategyPoint end{target.x, target.y};
+            if (strategySegmentDistance(start, end, leaderPoint, ballPoint) < 0.9 ||
+                strategySegmentDistance(start, end, ballPoint, kickEnd) < 0.85 ||
+                strategyPointSegmentDistance(ballPoint, start, end) < 1.3) {
+                totalCost += laneCrossPenalty;
+            }
+        }
+
+        for (size_t i = 0; i < assignedIds.size(); ++i) {
+            const StrategyPoint startI{
+                poses[assignedIds[i] - 1].x,
+                poses[assignedIds[i] - 1].y,
+            };
+            const StrategyPoint endI{targets[i].x, targets[i].y};
+            for (size_t j = i + 1; j < assignedIds.size(); ++j) {
+                const StrategyPoint startJ{
+                    poses[assignedIds[j] - 1].x,
+                    poses[assignedIds[j] - 1].y,
+                };
+                const StrategyPoint endJ{targets[j].x, targets[j].y};
+                if (strategySegmentDistance(startI, endI, startJ, endJ) < 0.7) {
+                    totalCost += pathCrossPenalty;
+                }
+            }
+        }
+
+        if (totalCost + 1e-6 < bestCost) {
+            bestCost = totalCost;
+            bestPermutation = permutation;
+        }
+    } while (std::next_permutation(
+        permutation.begin(), permutation.end(), [](AssistSlot lhs, AssistSlot rhs) {
+            return static_cast<int>(lhs) < static_cast<int>(rhs);
+        }));
+
+    for (size_t i = 0; i < assignedIds.size(); ++i) {
+        result[assignedIds[i] - 1] = bestPermutation[i];
+    }
+    return result;
+}
+
+bool assistAssignmentsValid(
+    const std::array<AssistSlot, HL_MAX_NUM_PLAYERS> &assignments,
+    const vector<int> &assistantIds)
+{
+    const vector<AssistSlot> desiredSlots = slotsForAssistCount(assistantIds.size());
+    if (assistantIds.size() > desiredSlots.size()) return false;
+    vector<AssistSlot> actualSlots;
+    for (int id : assistantIds) {
+        const AssistSlot slot = assignments[id - 1];
+        if (!isUsableAssistSlot(slot)) return false;
+        actualSlots.push_back(slot);
+    }
+    std::sort(actualSlots.begin(), actualSlots.end(), [](AssistSlot lhs, AssistSlot rhs) {
+        return static_cast<int>(lhs) < static_cast<int>(rhs);
+    });
+    vector<AssistSlot> sortedDesired = desiredSlots;
+    std::sort(sortedDesired.begin(), sortedDesired.end(), [](AssistSlot lhs, AssistSlot rhs) {
+        return static_cast<int>(lhs) < static_cast<int>(rhs);
+    });
+    return actualSlots == sortedDesired;
 }
 } // namespace
 
@@ -181,6 +529,36 @@ Brain::Brain() : rclcpp::Node("brain_node")
     declare_parameter<double>("strategy.cooperation.goalie_distance_tie_margin", 0.15);
     declare_parameter<bool>("strategy.cooperation.goalie_fallback_use_gc_goalie", true);
     declare_parameter<bool>("strategy.cooperation.goalie_attack_handoff", true);
+    declare_parameter<double>("strategy.cooperation.leader_switch_cost_margin", 0.75);
+    declare_parameter<double>("strategy.cooperation.leader_switch_cost_ratio", 0.90);
+    declare_parameter<double>("strategy.cooperation.leader_switch_confirm_ms", 350.0);
+    declare_parameter<double>("strategy.cooperation.leader_min_hold_ms", 1000.0);
+    declare_parameter<double>("strategy.cooperation.leader_ownerless_fallback_ms", 1500.0);
+    declare_parameter<double>("strategy.cooperation.assist_shadow_side_hold_ms", 1800.0);
+    declare_parameter<double>("strategy.cooperation.assist_slot_switch_penalty", 25.0);
+    declare_parameter<double>("strategy.cooperation.assist_anchor_switch_penalty", 60.0);
+    declare_parameter<double>("strategy.cooperation.assist_lane_cross_penalty", 35.0);
+    declare_parameter<double>("strategy.cooperation.assist_path_cross_penalty", 20.0);
+    declare_parameter<double>("strategy.cooperation.assist_target_deadband", 0.25);
+    declare_parameter<double>("strategy.cooperation.assist_anchor_deadband", 0.40);
+    declare_parameter<double>("strategy.cooperation.assist_anchor_hold_ms", 1500.0);
+    declare_parameter<bool>("strategy.cooperation.assist_avoid_obstacles", true);
+    declare_parameter<double>("strategy.cooperation.assist_teammate_position_clearance", 0.85);
+    declare_parameter<double>("strategy.cooperation.assist_teammate_path_clearance", 0.60);
+    declare_parameter<double>("strategy.cooperation.assist_yield_timeout_ms", 2500.0);
+    declare_parameter<double>("strategy.cooperation.assist_waypoint_lock_ms", 800.0);
+    declare_parameter<double>("strategy.cooperation.assist_waypoint_ttl_ms", 4000.0);
+    declare_parameter<double>("strategy.cooperation.assist_waypoint_no_progress_ms", 1500.0);
+    declare_parameter<double>("strategy.cooperation.tactical_packet_timeout_ms", 2000.0);
+    declare_parameter<double>("strategy.search.initial_spin_secs", 6.0);
+    declare_parameter<double>("strategy.search.waypoint_scan_secs", 4.0);
+    declare_parameter<double>("strategy.search.waypoint_timeout_secs", 14.0);
+    declare_parameter<double>("strategy.search.last_observation_max_age_secs", 20.0);
+    declare_parameter<double>("strategy.search.vx_limit", 0.65);
+    declare_parameter<double>("strategy.search.vy_limit", 0.35);
+    declare_parameter<double>("strategy.search.vtheta_limit", 1.0);
+    declare_parameter<double>("strategy.search.arrival_tolerance", 0.65);
+    declare_parameter<double>("strategy.freekick.execution_timeout_ms", 10000.0);
     declare_parameter<bool>("strategy.far_set_play_search.enable", true);
     declare_parameter<double>("strategy.far_set_play_search.trigger_x", 0.0);
     declare_parameter<double>("strategy.far_set_play_search.field_target_x_ratio", 0.25);
@@ -195,6 +573,8 @@ Brain::Brain() : rclcpp::Node("brain_node")
     declare_parameter<double>("RLVisionKick.goalie_clearance_power", 2.5);
 
     declare_parameter<int>("obstacle_avoidance.depth_sample_step", 16);
+    declare_parameter<int>("obstacle_avoidance.depth_confirm_frames", 2);
+    declare_parameter<int>("obstacle_avoidance.depth_clear_frames", 2);
     declare_parameter<double>("obstacle_avoidance.obstacle_min_height", 0.15);
     declare_parameter<double>("obstacle_avoidance.grid_size", 0.2);
     declare_parameter<double>("obstacle_avoidance.max_x", 0.2);
@@ -205,14 +585,50 @@ Brain::Brain() : rclcpp::Node("brain_node")
     declare_parameter<double>("obstacle_avoidance.ball_exclusion_height", 0.3);
     declare_parameter<int>("obstacle_avoidance.occupancy_threshold", 5);
     declare_parameter<double>("obstacle_avoidance.collision_threshold", 0.5);
+    declare_parameter<double>("obstacle_avoidance.self_robot_radius", 0.35);
     declare_parameter<double>("obstacle_avoidance.safe_distance", 2.0);
     declare_parameter<double>("obstacle_avoidance.avoid_secs", 3.0);
     declare_parameter<bool>("obstacle_avoidance.enable_freekick_avoid", false);
+    declare_parameter<bool>("obstacle_avoidance.enable_ball_obstacle", true);
+    declare_parameter<double>("obstacle_avoidance.ball_obstacle_radius", 0.28);
+    declare_parameter<double>("obstacle_avoidance.ball_obstacle_max_age_msecs", 500.0);
+    declare_parameter<bool>("obstacle_avoidance.avoid_person", true);
     declare_parameter<double>("obstacle_avoidance.freekick_start_placing_safe_distance", 0.5);
     declare_parameter<double>("obstacle_avoidance.freekick_start_placing_avoid_secs", 1.5);
     declare_parameter<double>("obstacle_avoidance.obstacle_memory_msecs", 500.0);
-    declare_parameter<bool>("obstacle_avoidance.avoid_during_chase", false);
-    declare_parameter<double>("obstacle_avoidance.chase_ao_safe_dist", 2.0);
+    declare_parameter<double>("obstacle_avoidance.robot_obstacle_memory_msecs", 1000.0);
+    declare_parameter<int>("obstacle_avoidance.robot_confirm_frames", 2);
+    declare_parameter<double>("obstacle_avoidance.robot_match_distance", 0.7);
+    declare_parameter<double>("obstacle_avoidance.robot_merge_distance", 0.30);
+    declare_parameter<double>("obstacle_avoidance.robot_min_confidence", 40.0);
+    declare_parameter<double>("obstacle_avoidance.robot_tracking_alpha", 0.65);
+    declare_parameter<double>("obstacle_avoidance.robot_obstacle_distance", 3.5);
+    declare_parameter<double>("obstacle_avoidance.robot_obstacle_min_distance", 0.20);
+    declare_parameter<double>("obstacle_avoidance.robot_depth_fusion_distance", 0.50);
+    declare_parameter<double>("obstacle_avoidance.robot_depth_fusion_max_age_msecs", 250.0);
+    declare_parameter<double>("obstacle_avoidance.upright_robot_radius", 0.45);
+    declare_parameter<double>("obstacle_avoidance.fallen_robot_radius", 0.70);
+    declare_parameter<double>("obstacle_avoidance.max_robot_footprint_width", 1.5);
+    declare_parameter<double>("obstacle_avoidance.max_robot_footprint_radius_increase", 0.15);
+    declare_parameter<double>("obstacle_avoidance.robot_path_clearance", 0.12);
+    declare_parameter<double>("obstacle_avoidance.robot_avoidance_speed", 0.85);
+    declare_parameter<double>("obstacle_avoidance.robot_avoidance_min_speed", 0.25);
+    declare_parameter<double>("obstacle_avoidance.robot_avoidance_min_vy", 0.15);
+    declare_parameter<double>("obstacle_avoidance.robot_avoidance_reverse_speed", 0.35);
+    declare_parameter<double>("obstacle_avoidance.robot_avoidance_switch_penalty", 0.8);
+    declare_parameter<double>("obstacle_avoidance.avoidance_direction_lock_msecs", 1500.0);
+    declare_parameter<double>("obstacle_avoidance.avoidance_direction_switch_margin", 0.20);
+    declare_parameter<double>("obstacle_avoidance.blocked_recovery_turn_rate", 0.50);
+    declare_parameter<double>("obstacle_avoidance.fallen_robot_distance", 2.8);
+    declare_parameter<double>("obstacle_avoidance.fallen_robot_angle", 0.7853981633974483);
+    declare_parameter<bool>("obstacle_avoidance.enable_fallen_robot_visual_kick_exit", true);
+    declare_parameter<bool>("obstacle_avoidance.log_enable", false);
+    declare_parameter<string>("obstacle_avoidance.log_path", "obstacle_avoidance.log");
+    declare_parameter<double>("obstacle_avoidance.log_hz", 5.0);
+    declare_parameter<double>("obstacle_avoidance.log_max_size_mb", 10.0);
+    declare_parameter<int>("obstacle_avoidance.log_max_files", 3);
+    declare_parameter<bool>("obstacle_avoidance.avoid_during_chase", true);
+    declare_parameter<double>("obstacle_avoidance.chase_ao_safe_dist", 1.5);
     declare_parameter<bool>("obstacle_avoidance.avoid_during_kick", false);
     declare_parameter<double>("obstacle_avoidance.kick_ao_safe_dist", 1.0);
     declare_parameter<bool>("obstacle_avoidance.kick_ao_use_shoot", false);
@@ -231,6 +647,25 @@ Brain::Brain() : rclcpp::Node("brain_node")
     declare_parameter<string>("rerunLog.log_dir", "");
     declare_parameter<double>("rerunLog.max_log_file_mins", 5.0);
     declare_parameter<int>("rerunLog.img_interval", 10);
+    declare_parameter<double>("rerunLog.visual_hz", 20.0);
+    declare_parameter<double>("rerunLog.timeseries_hz", 10.0);
+    declare_parameter<double>("rerunLog.debug_hz", 5.0);
+
+    declare_parameter<double>("recovery.post_getup_odom_settle_minimum_ms", 3500.0);
+    declare_parameter<double>("recovery.post_getup_odom_settle_window_ms", 750.0);
+    declare_parameter<double>("recovery.post_getup_odom_settle_maximum_ms", 7500.0);
+    declare_parameter<double>("recovery.post_getup_odom_settle_max_xy_range_m", 0.015);
+    declare_parameter<double>("recovery.post_getup_odom_settle_max_theta_range_deg", 0.75);
+    declare_parameter<double>("recovery.post_getup_odom_settle_max_tilt_rad", 0.30);
+    declare_parameter<double>("recovery.post_getup_odom_settle_max_gyro_rad_per_sec", 0.35);
+    declare_parameter<int>("recovery.heading_realign_window_ms", 9000);
+    declare_parameter<int>("recovery.heading_realign_attempts", 18);
+    declare_parameter<int>("recovery.heading_realign_interval_ms", 300);
+    declare_parameter<int>("recovery.heading_realign_confirmations", 2);
+    declare_parameter<double>("recovery.heading_realign_max_delta_rad", 1.85);
+    declare_parameter<double>("recovery.heading_realign_min_delta_rad", 0.20);
+    declare_parameter<double>("recovery.heading_realign_consistency_rad", 0.25);
+    declare_parameter<double>("recovery.heading_realign_max_candidate_pos_m", 2.5);
 
     declare_parameter<bool>("debug.log_ball_pos", false);
     declare_parameter<bool>("debug.low_frequency_status.enable", false);
@@ -283,6 +718,7 @@ void Brain::init()
     
     config = std::make_shared<BrainConfig>();
     loadConfig();
+    configureObstacleAvoidanceLogger();
 
     data = std::make_shared<BrainData>();
     ballStateEstimator = std::make_unique<ball_state_estimator::BallStateEstimator>();
@@ -405,6 +841,9 @@ void Brain::loadConfig()
     get_parameter("rerunLog.log_dir", config->rerunLogLogDir);
     get_parameter("rerunLog.max_log_file_mins", config->rerunLogMaxFileMins);
     get_parameter("rerunLog.img_interval", config->rerunLogImgInterval);
+    get_parameter("rerunLog.visual_hz", config->rerunLogVisualHz);
+    get_parameter("rerunLog.timeseries_hz", config->rerunLogTimeseriesHz);
+    get_parameter("rerunLog.debug_hz", config->rerunLogDebugHz);
 
     get_parameter("sound.enable", config->soundEnable);
     get_parameter("sound.sound_pack", config->soundPack);
@@ -1042,13 +1481,91 @@ void Brain::handleCooperation() {
             activeVisualKickOwner = candidate;
         }
     }
-    const int ownerId = activeVisualKickOwner.id > 0
-        ? activeVisualKickOwner.id
-        : bestOwner.id;
+
+    auto findCandidate = [&](int id) -> const BallOwnerCandidate * {
+        for (const auto &candidate : ownerCandidates) {
+            if (candidate.id == id) return &candidate;
+        }
+        return nullptr;
+    };
+
+    const auto nowMono = monotonicNow();
+    const int oldOwnerId = data->tmBallOwnerId;
+    int selectedOwnerId = oldOwnerId;
+
+    if (activeVisualKickOwner.id > 0) {
+        selectedOwnerId = activeVisualKickOwner.id;
+        data->tmPendingBallOwnerId = 0;
+        data->tmPendingOwnerSince = rclcpp::Time(0, 0, RCL_STEADY_TIME);
+    } else if (ownerCandidates.empty()) {
+        selectedOwnerId = 0;
+        data->tmPendingBallOwnerId = 0;
+        data->tmPendingOwnerSince = rclcpp::Time(0, 0, RCL_STEADY_TIME);
+    } else {
+        const BallOwnerCandidate *currentOwner = findCandidate(oldOwnerId);
+        if (currentOwner == nullptr) {
+            selectedOwnerId = bestOwner.id;
+            data->tmPendingBallOwnerId = 0;
+            data->tmPendingOwnerSince = rclcpp::Time(0, 0, RCL_STEADY_TIME);
+        } else if (bestOwner.id == currentOwner->id) {
+            selectedOwnerId = currentOwner->id;
+            data->tmPendingBallOwnerId = 0;
+            data->tmPendingOwnerSince = rclcpp::Time(0, 0, RCL_STEADY_TIME);
+        } else {
+            const double costMargin = std::max(
+                0.0,
+                get_parameter("strategy.cooperation.leader_switch_cost_margin").as_double());
+            const double costRatio = std::clamp(
+                get_parameter("strategy.cooperation.leader_switch_cost_ratio").as_double(),
+                0.1,
+                1.0);
+            const double minimumHoldMs = std::max(
+                0.0,
+                get_parameter("strategy.cooperation.leader_min_hold_ms").as_double());
+            const double confirmationMs = std::max(
+                0.0,
+                get_parameter("strategy.cooperation.leader_switch_confirm_ms").as_double());
+            const bool leaseExpired =
+                monotonicElapsedMs(data->tmOwnerAdoptedAt) >= minimumHoldMs;
+            const bool challengerDecisivelyBetter =
+                bestOwner.cost + costMargin < currentOwner->cost &&
+                bestOwner.cost <= currentOwner->cost * costRatio;
+
+            if (!leaseExpired || !challengerDecisivelyBetter) {
+                data->tmPendingBallOwnerId = 0;
+                data->tmPendingOwnerSince = rclcpp::Time(0, 0, RCL_STEADY_TIME);
+            } else if (data->tmPendingBallOwnerId != bestOwner.id) {
+                data->tmPendingBallOwnerId = bestOwner.id;
+                data->tmPendingOwnerSince = nowMono;
+            } else if (monotonicElapsedMs(data->tmPendingOwnerSince) >= confirmationMs) {
+                selectedOwnerId = bestOwner.id;
+                data->tmPendingBallOwnerId = 0;
+                data->tmPendingOwnerSince = rclcpp::Time(0, 0, RCL_STEADY_TIME);
+            }
+        }
+    }
+
+    const bool ownerChanged = selectedOwnerId != oldOwnerId;
+    if (ownerChanged) {
+        data->tmPreviousBallOwnerId = oldOwnerId;
+        data->tmBallOwnerId = selectedOwnerId;
+        data->tmOwnerAdoptedAt = nowMono;
+        data->tmPendingBallOwnerId = 0;
+        data->tmPendingOwnerSince = rclcpp::Time(0, 0, RCL_STEADY_TIME);
+    }
+    if (data->tmBallOwnerId == 0) {
+        if (data->tmOwnerlessSince.nanoseconds() == 0) {
+            data->tmOwnerlessSince = nowMono;
+        }
+    } else {
+        data->tmOwnerlessSince = rclcpp::Time(0, 0, RCL_STEADY_TIME);
+    }
+
+    const int ownerId = data->tmBallOwnerId;
     data->tmImLead = data->tmImAlive && ownerId == selfId;
     tree->setEntry<bool>("is_lead", data->tmImLead);
-    log_(format("ball owner: %d, myCost: %.1f, myCostRank: %d, myStrikerCostRank: %d, kickoffGroupRank: %d, myStrikerIDRank: %d",
-        ownerId, data->tmMyCost, myCostRank, myStrikerCostRank,
+    log_(format("ball owner: %d (old=%d), myCost: %.1f, myCostRank: %d, myStrikerCostRank: %d, kickoffGroupRank: %d, myStrikerIDRank: %d",
+        ownerId, oldOwnerId, data->tmMyCost, myCostRank, myStrikerCostRank,
         data->kickoffStrikerGroupRank, myStrikerIDRank));
 
 
@@ -1127,7 +1644,408 @@ void Brain::handleCooperation() {
 
     tree->setEntry<bool>("is_lead", data->tmImLead);
 
+    // 5v5 语义站位分配（COVER_MID / SHADOW_SUPPORT / ANCHOR_COVER / WIDE_OUTLET）
+    {
+        std::lock_guard<std::mutex> cooperationLock(data->cooperationMutex);
+        const string currentSelfRole = tree->getEntry<string>("player_role");
+        vector<int> assistantIds;
+        if (data->tmImAlive && currentSelfRole == "striker" && selfId != data->tmBallOwnerId) {
+            assistantIds.push_back(selfId);
+        }
+        for (int tmIdx : aliveTmIdxs) {
+            const int tmId = tmIdx + 1;
+            if (tmSnap[tmIdx].role == "striker" && tmId != data->tmBallOwnerId) {
+                assistantIds.push_back(tmId);
+            }
+        }
+        std::sort(assistantIds.begin(), assistantIds.end());
+        if (assistantIds.size() > 4) assistantIds.resize(4);
+
+        uint32_t rosterMask = 0;
+        for (int id : assistantIds) rosterMask |= (1u << (id - 1));
+
+        std::array<Pose2D, HL_MAX_NUM_PLAYERS> playerPoses{};
+        playerPoses[selfIdx] = data->robotPoseToField;
+        for (int tmIdx : aliveTmIdxs) {
+            playerPoses[tmIdx] = tmSnap[tmIdx].robotPoseToField;
+        }
+        Pose2D leaderPose = data->robotPoseToField;
+        double leaderKickDir = data->kickDir;
+        Point formationBall = data->ball.posToField;
+        if (data->tmBallOwnerId > 0 && data->tmBallOwnerId != selfId &&
+            data->tmBallOwnerId <= HL_MAX_NUM_PLAYERS) {
+            const int ownerIdx = data->tmBallOwnerId - 1;
+            if (std::isfinite(tmSnap[ownerIdx].robotPoseToField.x) &&
+                std::isfinite(tmSnap[ownerIdx].robotPoseToField.y)) {
+                leaderPose = tmSnap[ownerIdx].robotPoseToField;
+            }
+            if (std::isfinite(tmSnap[ownerIdx].kickDir)) {
+                leaderKickDir = tmSnap[ownerIdx].kickDir;
+            }
+            if (tmSnap[ownerIdx].ballDetected &&
+                std::isfinite(tmSnap[ownerIdx].ballPosToField.x) &&
+                std::isfinite(tmSnap[ownerIdx].ballPosToField.y)) {
+                formationBall = tmSnap[ownerIdx].ballPosToField;
+            }
+        }
+        if (!std::isfinite(leaderKickDir)) leaderKickDir = 0.0;
+        if (!std::isfinite(formationBall.x) || !std::isfinite(formationBall.y)) {
+            formationBall = {0.0, 0.0, 0.0};
+        }
+
+        const int preferredFormationShadowSide = preferredShadowSide(
+            formationBall,
+            leaderKickDir,
+            data->tmBallOwnerId,
+            config->fieldDimensions);
+        const double shadowSideHoldMs = std::max(
+            0.0,
+            get_parameter("strategy.cooperation.assist_shadow_side_hold_ms").as_double());
+        const StrategyPoint currentShadow = calculateShadowTarget(
+            formationBall,
+            data->tmFormationShadowSide,
+            config->fieldDimensions);
+        const StrategyPoint preferredShadow = calculateShadowTarget(
+            formationBall,
+            preferredFormationShadowSide,
+            config->fieldDimensions);
+        const bool shadowHoldExpired =
+            monotonicElapsedMs(data->tmFormationShadowSideChangedAt) >= shadowSideHoldMs;
+        const double currentKickClearance = assist_strategy_policy::kickLaneClearance(
+            {currentShadow.x, currentShadow.y},
+            {formationBall.x, formationBall.y},
+            leaderKickDir);
+        const double preferredKickClearance = assist_strategy_policy::kickLaneClearance(
+            {preferredShadow.x, preferredShadow.y},
+            {formationBall.x, formationBall.y},
+            leaderKickDir);
+        const bool currentBlocksKickLane = currentKickClearance < 0.97;
+        const bool meaningfulImprovement =
+            preferredKickClearance - currentKickClearance > 0.35 ||
+            std::fabs(currentShadow.y) - std::fabs(preferredShadow.y) > 0.6;
+        const int selectedShadowSide = assist_strategy_policy::selectShadowSide(
+            data->tmFormationShadowSide,
+            preferredFormationShadowSide,
+            ownerChanged,
+            shadowHoldExpired,
+            currentBlocksKickLane,
+            meaningfulImprovement);
+        if (selectedShadowSide != data->tmFormationShadowSide) {
+            data->tmFormationShadowSide = selectedShadowSide;
+            data->tmFormationShadowSideChangedAt = nowMono;
+        } else if (ownerChanged) {
+            data->tmFormationShadowSideChangedAt = nowMono;
+        }
+
+        data->tmFormationBall = formationBall;
+        data->tmFormationLeaderPose = leaderPose;
+        data->tmFormationKickDir = leaderKickDir;
+
+        const double normalSwitchPenalty = std::max(
+            0.0,
+            get_parameter("strategy.cooperation.assist_slot_switch_penalty").as_double());
+        const double anchorSwitchPenalty = std::max(
+            normalSwitchPenalty,
+            get_parameter("strategy.cooperation.assist_anchor_switch_penalty").as_double());
+        const double laneCrossPenalty = std::max(
+            0.0,
+            get_parameter("strategy.cooperation.assist_lane_cross_penalty").as_double());
+        const double pathCrossPenalty = std::max(
+            0.0,
+            get_parameter("strategy.cooperation.assist_path_cross_penalty").as_double());
+        const bool localFormationInvalid =
+            !assistAssignmentsValid(data->tmAssistSlots, assistantIds);
+        const bool formationContextChanged =
+            ownerChanged || data->tmFormationRosterMask != rosterMask;
+        if (formationContextChanged || localFormationInvalid) {
+            data->tmAssistSlots = calculateAssistAssignments(
+                assistantIds,
+                data->tmAssistSlots,
+                oldOwnerId,
+                data->tmBallOwnerId,
+                playerPoses,
+                formationBall,
+                leaderPose,
+                leaderKickDir,
+                data->tmFormationShadowSide,
+                config->fieldDimensions,
+                normalSwitchPenalty,
+                anchorSwitchPenalty,
+                laneCrossPenalty,
+                pathCrossPenalty);
+        }
+        data->tmFormationRosterMask = rosterMask;
+
+        const AssistSlot oldAssistSlot = data->tmMyAssistSlot;
+        data->tmMyAssistSlot =
+            data->tmImAlive && currentSelfRole == "striker" && !data->tmImLead &&
+                    data->tmBallOwnerId > 0
+            ? data->tmAssistSlots[selfIdx]
+            : AssistSlot::UNASSIGNED;
+        const bool assistSlotChanged = oldAssistSlot != data->tmMyAssistSlot;
+        const bool lostBallOwnership =
+            ownerChanged && oldOwnerId == selfId && data->tmBallOwnerId != selfId;
+        if (assistSlotChanged) {
+            data->tmAssistTargetValid = false;
+            data->tmAssistWaypointValid = false;
+            data->tmAssistYieldSide = 0;
+            data->tmAssistYieldTimeoutMs = 0.0;
+            data->tmAssistYieldRouteExtended = false;
+            data->tmAssistWaypointFailureCount = 0;
+            data->tmAssistPhase = isUsableAssistSlot(data->tmMyAssistSlot)
+                ? AssistPhase::TRANSIT_SLOT
+                : AssistPhase::HOLD;
+            data->tmAssistPhaseChangedAt = nowMono;
+        }
+        if (lostBallOwnership && isUsableAssistSlot(data->tmMyAssistSlot)) {
+            const StrategyPoint approach = strategyNormalizedOr({
+                formationBall.x - leaderPose.x,
+                formationBall.y - leaderPose.y,
+            });
+            const StrategyPoint robotFromLeader{
+                data->robotPoseToField.x - leaderPose.x,
+                data->robotPoseToField.y - leaderPose.y,
+            };
+            double sideValue = strategyCross(approach, robotFromLeader);
+            if (std::fabs(sideValue) < 0.15) {
+                const Pose2D slotTarget = calculateAssistSlotTarget(
+                    data->tmMyAssistSlot,
+                    formationBall,
+                    leaderKickDir,
+                    data->tmBallOwnerId,
+                    data->tmFormationShadowSide,
+                    assistantIds.size(),
+                    config->fieldDimensions);
+                sideValue = strategyCross(approach, {
+                    slotTarget.x - leaderPose.x,
+                    slotTarget.y - leaderPose.y,
+                });
+            }
+            data->tmAssistYieldSide = std::fabs(sideValue) < 1e-6
+                ? (selfId % 2 == 0 ? 1 : -1)
+                : (sideValue > 0.0 ? 1 : -1);
+            data->tmAssistPhase = AssistPhase::YIELD_LANE;
+            data->tmAssistPhaseChangedAt = nowMono;
+            data->tmAssistYieldTimeoutMs = 0.0;
+            data->tmAssistYieldRouteExtended = false;
+            data->tmAssistWaypointValid = false;
+        }
+
+        if (isUsableAssistSlot(data->tmMyAssistSlot)) {
+            Pose2D candidateTarget = calculateAssistSlotTarget(
+                data->tmMyAssistSlot,
+                formationBall,
+                leaderKickDir,
+                data->tmBallOwnerId,
+                data->tmFormationShadowSide,
+                assistantIds.size(),
+                config->fieldDimensions);
+            const double targetShift = std::hypot(
+                candidateTarget.x - data->tmAssistTarget.x,
+                candidateTarget.y - data->tmAssistTarget.y);
+            const bool anchorSlot =
+                data->tmMyAssistSlot == AssistSlot::ANCHOR_COVER;
+            const bool defensiveDanger = formationBall.x <
+                assist_strategy_policy::defensiveDangerBoundary({
+                    config->fieldDimensions.length,
+                    config->fieldDimensions.width,
+                    config->fieldDimensions.penaltyAreaLength,
+                    config->fieldDimensions.goalAreaLength,
+                });
+            const double targetDeadband = std::max(
+                0.0,
+                get_parameter(anchorSlot
+                    ? "strategy.cooperation.assist_anchor_deadband"
+                    : "strategy.cooperation.assist_target_deadband").as_double());
+            const double anchorHoldMs = std::max(
+                0.0,
+                get_parameter("strategy.cooperation.assist_anchor_hold_ms").as_double());
+            const bool holdExpired =
+                monotonicElapsedMs(data->tmAssistTargetUpdatedAt) >= anchorHoldMs;
+            const bool shouldUpdateTarget =
+                !data->tmAssistTargetValid ||
+                (targetShift > targetDeadband &&
+                    (!anchorSlot || defensiveDanger || holdExpired));
+            if (shouldUpdateTarget) {
+                if (anchorSlot && data->tmAssistTargetValid && !defensiveDanger) {
+                    candidateTarget.x = 0.65 * data->tmAssistTarget.x +
+                                        0.35 * candidateTarget.x;
+                    candidateTarget.y = 0.65 * data->tmAssistTarget.y +
+                                        0.35 * candidateTarget.y;
+                }
+                data->tmAssistTarget = candidateTarget;
+                data->tmAssistTargetValid = true;
+                data->tmAssistTargetUpdatedAt = nowMono;
+            }
+            data->tmAssistTarget.theta = std::atan2(
+                formationBall.y - data->tmAssistTarget.y,
+                formationBall.x - data->tmAssistTarget.x);
+        } else {
+            data->tmAssistTargetValid = false;
+            data->tmAssistWaypointValid = false;
+            data->tmAssistYieldTimeoutMs = 0.0;
+            data->tmAssistYieldRouteExtended = false;
+        }
+    }
+
+    updateFreeKickPlan();
     return;
+}
+
+double Brain::monotonicElapsedMs(const rclcpp::Time &timePoint) const
+{
+    if (timePoint.nanoseconds() <= 0) {
+        return std::numeric_limits<double>::infinity();
+    }
+    const auto now = monotonicNow();
+    if (timePoint.get_clock_type() != now.get_clock_type()) {
+        return std::numeric_limits<double>::infinity();
+    }
+    return static_cast<double>((now - timePoint).nanoseconds()) / 1e6;
+}
+
+void Brain::updateFreeKickPlan()
+{
+    std::lock_guard<std::mutex> cooperationLock(data->cooperationMutex);
+    auto &plan = data->freeKickPlan;
+    const string gameState = tree->getEntry<string>("gc_game_state");
+    const string subState = tree->getEntry<string>("gc_game_sub_state");
+    const bool ourRestart = tree->getEntry<bool>("gc_is_sub_state_kickoff_side");
+    const string &realSub = data->realGameSubState;
+
+    freekick_policy::Type currentType = freekick_policy::Type::None;
+    if (realSub == "DIRECT_FREEKICK") {
+        currentType = freekick_policy::Type::Direct;
+    } else if (realSub == "INDIRECT_FREEKICK") {
+        currentType = freekick_policy::Type::Indirect;
+    }
+
+    if (gameState != "PLAY" || !ourRestart || currentType == freekick_policy::Type::None) {
+        if (!data->isFreekickKickingOff || gameState != "PLAY") {
+            plan = FreeKickPlanState{};
+            return;
+        }
+    }
+
+    const int selfId = config->playerId;
+    const int numPlayers = std::clamp(config->numOfPlayers, 1, HL_MAX_NUM_PLAYERS);
+    const auto tmSnap = data->snapshotTeamStatuses();
+
+    if (subState == "STOP" && currentType != freekick_policy::Type::None) {
+        plan.type = currentType;
+        plan.phase = freekick_policy::Phase::Preparing;
+        plan.ourRestart = true;
+        plan.kickerId = data->tmBallOwnerId > 0 ? data->tmBallOwnerId : selfId;
+        plan.ballSnapshot = data->ball.posToField;
+        plan.executionStartedAt = rclcpp::Time(0, 0, RCL_STEADY_TIME);
+        plan.receiverId = 0;
+        if (plan.type == freekick_policy::Type::Indirect) {
+            std::vector<freekick_policy::Point> opponents;
+            for (const auto &robot : data->getRobots()) {
+                if (robot.label == "Opponent" || robot.label == "Person") {
+                    opponents.push_back({robot.posToField.x, robot.posToField.y});
+                }
+            }
+            const freekick_policy::Field field{
+                config->fieldDimensions.length,
+                config->fieldDimensions.width,
+            };
+            const freekick_policy::Point ballPt{
+                plan.ballSnapshot.x, plan.ballSnapshot.y};
+            double bestScore = -std::numeric_limits<double>::infinity();
+            for (int idx = 0; idx < numPlayers; ++idx) {
+                const int candidateId = idx + 1;
+                if (candidateId == plan.kickerId || data->penalty[idx] != PENALTY_NONE) {
+                    continue;
+                }
+                const bool candidateIsStriker =
+                    candidateId == selfId
+                    ? (tree->getEntry<string>("player_role") == "striker")
+                    : (tmSnap[idx].isAlive && tmSnap[idx].role == "striker");
+                if (!candidateIsStriker) continue;
+                const Pose2D candidatePose = candidateId == selfId
+                    ? data->robotPoseToField
+                    : tmSnap[idx].robotPoseToField;
+                if (!std::isfinite(candidatePose.x) || !std::isfinite(candidatePose.y)) {
+                    continue;
+                }
+                const freekick_policy::Point receiverPt{candidatePose.x, candidatePose.y};
+                const auto target = freekick_policy::chooseIndirectPassTarget(
+                    ballPt, receiverPt, opponents, field);
+                const double score = freekick_policy::indirectPassScore(
+                    ballPt, target, receiverPt, opponents);
+                if (score > bestScore) {
+                    bestScore = score;
+                    plan.receiverId = candidateId;
+                    plan.passTarget = {target.x, target.y, 0.0};
+                }
+            }
+        }
+        return;
+    }
+
+    if (plan.ourRestart && plan.phase == freekick_policy::Phase::Preparing &&
+        subState != "STOP") {
+        if (plan.type == freekick_policy::Type::Indirect &&
+            !freekick_policy::hasValidReceiver(
+                plan.type, plan.kickerId, plan.receiverId, numPlayers)) {
+            plan = FreeKickPlanState{};
+            return;
+        }
+        plan.phase = freekick_policy::Phase::Released;
+        plan.executionStartedAt = monotonicNow();
+    }
+
+    if (freekick_policy::isExecutionActive(plan.phase)) {
+        const double timeoutMs = std::max(
+            1000.0,
+            get_parameter("strategy.freekick.execution_timeout_ms").as_double());
+        const double elapsedMs = monotonicElapsedMs(plan.executionStartedAt);
+        if (std::isfinite(elapsedMs) &&
+            freekick_policy::executionExpired(plan.phase, elapsedMs, timeoutMs)) {
+            plan.phase = freekick_policy::Phase::Complete;
+        }
+    }
+}
+
+bool Brain::isFreeKickExecutionActive() const
+{
+    std::lock_guard<std::mutex> cooperationLock(data->cooperationMutex);
+    return data->freeKickPlan.ourRestart &&
+           freekick_policy::isExecutionActive(data->freeKickPlan.phase);
+}
+
+bool Brain::isFreeKickPlannedActor() const
+{
+    std::lock_guard<std::mutex> cooperationLock(data->cooperationMutex);
+    const auto &plan = data->freeKickPlan;
+    if (!plan.ourRestart || !freekick_policy::isExecutionActive(plan.phase)) {
+        return false;
+    }
+    return freekick_policy::actorForPhase(
+        plan.type, plan.phase, plan.kickerId, plan.receiverId) == config->playerId;
+}
+
+void Brain::notifyFreeKickStarted()
+{
+    std::lock_guard<std::mutex> cooperationLock(data->cooperationMutex);
+    auto &plan = data->freeKickPlan;
+    if (!plan.ourRestart) return;
+    if (freekick_policy::actorForPhase(
+            plan.type, plan.phase, plan.kickerId, plan.receiverId) == config->playerId) {
+        plan.phase = freekick_policy::kickStarted(plan.type, plan.phase);
+    }
+}
+
+void Brain::notifyFreeKickCompleted()
+{
+    std::lock_guard<std::mutex> cooperationLock(data->cooperationMutex);
+    auto &plan = data->freeKickPlan;
+    if (!plan.ourRestart) return;
+    if (freekick_policy::actorForPhase(
+            plan.type, plan.phase, plan.kickerId, plan.receiverId) == config->playerId) {
+        plan.phase = freekick_policy::kickCompleted(plan.type, plan.phase);
+    }
 }
 
 void Brain::updateMemory()
@@ -1327,13 +2245,14 @@ void Brain::updateBallPrediction()
 void Brain::updateRobotMemory() {
     auto robots = data->getRobots();
     vector<GameObject> newRobots = {};
+    const double robotMemoryMsecs = std::max(
+        0.0,
+        get_parameter("obstacle_avoidance.robot_obstacle_memory_msecs").as_double());
 
     for (int i = 0; i < robots.size(); i++) {
         auto r = robots[i];
-
-
-        if (msecsSince(r.timePoint) > 1000)  continue;
-
+        const double ageMs = msecsSince(r.timePoint);
+        if (!std::isfinite(ageMs) || ageMs < -50.0 || ageMs > robotMemoryMsecs) continue;
 
         updateRelativePos(r);
         newRobots.push_back(r);
@@ -1678,20 +2597,210 @@ bool Brain::isFallLocalizationHoldActive() const
     return fallLocalizationHoldActive_;
 }
 
+bool Brain::isRecoveryLocalizationHoldRequired() const
+{
+    return isTrueFallRecoveryState(data->recoveryState) ||
+           recoveryLocalizationPreHoldActive_ ||
+           recoveryPostGetupOdomSettleActive_;
+}
+
+void Brain::updateRecoveryLocalizationPreHold(double roll, double pitch)
+{
+    const auto now = monotonicNow();
+    if (!recoveryLocalizationPreHoldActive_ &&
+        data->recoveryState == RobotRecoveryState::IS_READY &&
+        fall_recovery_policy::shouldEnterLocalizationPreHold(roll, pitch)) {
+        recoveryLocalizationPreHoldActive_ = true;
+        recoveryLocalizationPreHoldReleaseCandidateAt_ =
+            rclcpp::Time(0, 0, RCL_STEADY_TIME);
+    }
+
+    if (!recoveryLocalizationPreHoldActive_) return;
+
+    if (isTrueFallRecoveryState(data->recoveryState) ||
+        !fall_recovery_policy::isLocalizationPreHoldReleaseTilt(roll, pitch)) {
+        recoveryLocalizationPreHoldReleaseCandidateAt_ =
+            rclcpp::Time(0, 0, RCL_STEADY_TIME);
+        return;
+    }
+
+    if (recoveryLocalizationPreHoldReleaseCandidateAt_.nanoseconds() <= 0) {
+        recoveryLocalizationPreHoldReleaseCandidateAt_ = now;
+        return;
+    }
+
+    const int64_t stableUs =
+        (now - recoveryLocalizationPreHoldReleaseCandidateAt_).nanoseconds() / 1000;
+    if (stableUs >= fall_recovery_policy::kLocalizationPreHoldReleaseConfirmUs) {
+        recoveryLocalizationPreHoldActive_ = false;
+        recoveryLocalizationPreHoldReleaseCandidateAt_ =
+            rclcpp::Time(0, 0, RCL_STEADY_TIME);
+    }
+}
+
+void Brain::beginPostGetupOdomSettling(const rclcpp::Time &now)
+{
+    if (now.nanoseconds() <= 0) return;
+
+    recoveryPostGetupOdomSettleActive_ = true;
+    recoveryPostGetupOdomSettleTimedOut_ = false;
+    recoveryPostGetupOdomSettleStartedAt_ = now;
+    recoveryPostGetupOdomSettleReason_ = "minimum_dwell";
+    recoveryPostGetupOdomSamples_.clear();
+#ifdef BRAIN_ENABLE_RERUN
+    if (log->enabled()) {
+        log->setTimeNow();
+        log->log("recovery", rerun::TextLog("Post-getup odometry settling started"));
+    }
+#endif
+}
+
+void Brain::updatePostGetupOdomSettling(const rclcpp::Time &now)
+{
+    if (!recoveryPostGetupOdomSettleActive_ ||
+        recoveryPostGetupOdomSettleStartedAt_.nanoseconds() <= 0) {
+        return;
+    }
+
+    const double minimumMs = std::max(
+        0.0, get_parameter("recovery.post_getup_odom_settle_minimum_ms").as_double());
+    const double windowMs = std::max(
+        1.0, get_parameter("recovery.post_getup_odom_settle_window_ms").as_double());
+    const double maximumMs = std::max(
+        minimumMs, get_parameter("recovery.post_getup_odom_settle_maximum_ms").as_double());
+    const double maxXyRangeM = std::max(
+        0.0, get_parameter("recovery.post_getup_odom_settle_max_xy_range_m").as_double());
+    const double maxThetaRangeDeg = std::max(
+        0.0, get_parameter("recovery.post_getup_odom_settle_max_theta_range_deg").as_double());
+    const double maxTiltRad = std::max(
+        0.0, get_parameter("recovery.post_getup_odom_settle_max_tilt_rad").as_double());
+    const double maxGyroRadPerSec = std::max(
+        0.0, get_parameter("recovery.post_getup_odom_settle_max_gyro_rad_per_sec").as_double());
+
+    const double elapsedMs =
+        (now - recoveryPostGetupOdomSettleStartedAt_).nanoseconds() / 1e6;
+    const int64_t firstEligibleNs = std::max(
+        recoveryPostGetupOdomSettleStartedAt_.nanoseconds(),
+        now.nanoseconds() - static_cast<int64_t>(windowMs * 1e6));
+
+    bool allSamplesFinite = true;
+    size_t sampleCount = 0;
+    rclcpp::Time firstSample(0, 0, RCL_STEADY_TIME);
+    rclcpp::Time lastSample(0, 0, RCL_STEADY_TIME);
+    double xMin = std::numeric_limits<double>::infinity();
+    double xMax = -std::numeric_limits<double>::infinity();
+    double yMin = std::numeric_limits<double>::infinity();
+    double yMax = -std::numeric_limits<double>::infinity();
+    double thetaMin = std::numeric_limits<double>::infinity();
+    double thetaMax = -std::numeric_limits<double>::infinity();
+    double unwrappedTheta = 0.0;
+    double previousTheta = 0.0;
+    bool havePreviousTheta = false;
+
+    for (const auto &sample : recoveryPostGetupOdomSamples_) {
+        if (sample.stamp.nanoseconds() < firstEligibleNs ||
+            sample.stamp.nanoseconds() > now.nanoseconds()) {
+            continue;
+        }
+        if (sampleCount == 0) firstSample = sample.stamp;
+        lastSample = sample.stamp;
+        ++sampleCount;
+        const auto &pose = sample.pose;
+        if (!std::isfinite(pose.x) || !std::isfinite(pose.y) ||
+            !std::isfinite(pose.theta)) {
+            allSamplesFinite = false;
+            continue;
+        }
+        xMin = std::min(xMin, pose.x);
+        xMax = std::max(xMax, pose.x);
+        yMin = std::min(yMin, pose.y);
+        yMax = std::max(yMax, pose.y);
+        if (!havePreviousTheta) {
+            unwrappedTheta = pose.theta;
+            havePreviousTheta = true;
+        } else {
+            unwrappedTheta += fall_recovery_policy::normalizeAngle(
+                pose.theta - previousTheta);
+        }
+        previousTheta = pose.theta;
+        thetaMin = std::min(thetaMin, unwrappedTheta);
+        thetaMax = std::max(thetaMax, unwrappedTheta);
+    }
+
+    const bool odomFinite = sampleCount > 0 && havePreviousTheta && allSamplesFinite;
+    const double coverageMs = sampleCount >= 2
+        ? (lastSample - firstSample).nanoseconds() / 1e6
+        : 0.0;
+    const bool windowReady = sampleCount >= 10 && coverageMs >= windowMs * 0.95;
+    const double xRange = odomFinite ? std::max(0.0, xMax - xMin) : -1.0;
+    const double yRange = odomFinite ? std::max(0.0, yMax - yMin) : -1.0;
+    const double thetaRange = odomFinite ? std::max(0.0, thetaMax - thetaMin) : -1.0;
+    const bool imuUpright = !recoveryLatestImuValid_ ||
+        fall_recovery_policy::bodyTilt(
+            recoveryLatestImuRoll_, recoveryLatestImuPitch_) <= maxTiltRad;
+    const bool gyroQuiet = !recoveryLatestImuValid_ ||
+        recoveryLatestGyroMagnitude_ <= maxGyroRadPerSec;
+
+    const auto decision = fall_recovery_policy::evaluatePostGetupOdomSettling({
+        elapsedMs,
+        minimumMs,
+        maximumMs,
+        windowReady,
+        odomFinite,
+        imuUpright,
+        gyroQuiet,
+        xRange,
+        yRange,
+        thetaRange,
+        maxXyRangeM,
+        maxThetaRangeDeg * M_PI / 180.0,
+    });
+    recoveryPostGetupOdomSettleReason_ = decision.reason;
+    if (decision.active) return;
+
+    recoveryPostGetupOdomSettleActive_ = false;
+    recoveryPostGetupOdomSettleTimedOut_ = decision.timedOut;
+    RCLCPP_INFO(
+        get_logger(),
+        "Post-getup odometry settling released: reason=%s timeout=%d elapsed=%.0fms",
+        decision.reason,
+        decision.timedOut ? 1 : 0,
+        elapsedMs);
+}
+
 void Brain::updateFallLocalizationHoldState(bool holdActive)
 {
     if (holdActive && !fallLocalizationHoldActive_) {
         fallLocalizationHoldActive_ = true;
+        fallLocalizationHoldFromTrueRecovery_ =
+            isTrueFallRecoveryState(data->recoveryState) ||
+            recoveryPostGetupOdomSettleActive_;
         fallLocalizationHoldPose_ = data->robotPoseToField;
         fallLocalizationHoldOdomToField_ = data->odomToField;
+        fallLocalizationHoldStartFieldTheta_ = data->robotPoseToField.theta;
+        fallLocalizationHoldStartOdomTheta_ = data->robotPoseToOdom.theta;
         RCLCPP_WARN(
             get_logger(),
             "Freezing field localization during fall recovery at (%.3f, %.3f, %.3f)",
             fallLocalizationHoldPose_.x,
             fallLocalizationHoldPose_.y,
             fallLocalizationHoldPose_.theta);
+    } else if (holdActive && fallLocalizationHoldActive_) {
+        if (isTrueFallRecoveryState(data->recoveryState) ||
+            recoveryPostGetupOdomSettleActive_) {
+            fallLocalizationHoldFromTrueRecovery_ = true;
+        }
     } else if (!holdActive && fallLocalizationHoldActive_) {
         fallLocalizationHoldActive_ = false;
+        if (fallLocalizationHoldFromTrueRecovery_) {
+            recoveryLocalizationReleasedAt_ = monotonicNow();
+            recoveryHeadingRealignLastAttemptAt_ = rclcpp::Time(0, 0, RCL_STEADY_TIME);
+            recoveryHeadingRealignAttemptsRemaining_ = std::max(
+                0, static_cast<int>(get_parameter("recovery.heading_realign_attempts").as_int()));
+            recoveryHeadingRealignAttemptInFlight_ = false;
+            recoveryHeadingRealignCandidateConfirmations_ = 0;
+        }
+        fallLocalizationHoldFromTrueRecovery_ = false;
         RCLCPP_INFO(
             get_logger(),
             "Released fall localization hold at (%.3f, %.3f, %.3f)",
@@ -1699,6 +2808,121 @@ void Brain::updateFallLocalizationHoldState(bool holdActive)
             fallLocalizationHoldPose_.y,
             fallLocalizationHoldPose_.theta);
     }
+}
+
+bool Brain::isPostRecoveryHeadingRealignActive()
+{
+    std::lock_guard<std::recursive_mutex> stateLock(brainStateMutex_);
+    if (recoveryHeadingRealignAttemptsRemaining_ <= 0 ||
+        recoveryLocalizationReleasedAt_.nanoseconds() <= 0) {
+        return false;
+    }
+    const int windowMs = std::max(
+        0, static_cast<int>(get_parameter("recovery.heading_realign_window_ms").as_int()));
+    if (msecsSince(recoveryLocalizationReleasedAt_) >= windowMs) {
+        recoveryHeadingRealignAttemptsRemaining_ = 0;
+        recoveryHeadingRealignCandidateConfirmations_ = 0;
+        recoveryHeadingRealignAttemptInFlight_ = false;
+        return false;
+    }
+    return true;
+}
+
+bool Brain::beginPostRecoveryHeadingRealignAttempt()
+{
+    std::lock_guard<std::recursive_mutex> stateLock(brainStateMutex_);
+    if (!isPostRecoveryHeadingRealignActive()) return false;
+    const int intervalMs = std::max(
+        50, static_cast<int>(get_parameter("recovery.heading_realign_interval_ms").as_int()));
+    if (recoveryHeadingRealignLastAttemptAt_.nanoseconds() > 0 &&
+        msecsSince(recoveryHeadingRealignLastAttemptAt_) < intervalMs) {
+        return false;
+    }
+    recoveryHeadingRealignLastAttemptAt_ = monotonicNow();
+    --recoveryHeadingRealignAttemptsRemaining_;
+    recoveryHeadingRealignAttemptInFlight_ = true;
+    return true;
+}
+
+bool Brain::applyPostRecoveryHeadingRealignCandidate(
+    const Pose2D &candidatePose, double residual)
+{
+    std::lock_guard<std::recursive_mutex> stateLock(brainStateMutex_);
+    if (!recoveryHeadingRealignAttemptInFlight_) return false;
+    recoveryHeadingRealignAttemptInFlight_ = false;
+
+    const int windowMs = std::max(
+        0, static_cast<int>(get_parameter("recovery.heading_realign_window_ms").as_int()));
+    if (fallLocalizationHoldActive_ ||
+        isRecoveryLocalizationHoldRequired() ||
+        recoveryLocalizationReleasedAt_.nanoseconds() <= 0 ||
+        msecsSince(recoveryLocalizationReleasedAt_) >= windowMs) {
+        recoveryHeadingRealignAttemptsRemaining_ = 0;
+        recoveryHeadingRealignCandidateConfirmations_ = 0;
+        return false;
+    }
+
+    const Pose2D currentPose = data->robotPoseToField;
+    const double maxPositionDelta = std::max(
+        0.0, get_parameter("recovery.heading_realign_max_candidate_pos_m").as_double());
+    if (!fall_recovery_policy::isSafeHeadingRealignCandidate(
+            fallLocalizationHoldPose_.x,
+            currentPose.x, currentPose.y,
+            candidatePose.x, candidatePose.y,
+            maxPositionDelta)) {
+        recoveryHeadingRealignCandidateConfirmations_ = 0;
+        return false;
+    }
+
+    const double maxHeadingDelta = std::max(
+        0.0, get_parameter("recovery.heading_realign_max_delta_rad").as_double());
+    if (!std::isfinite(currentPose.theta) || !std::isfinite(candidatePose.theta)) {
+        recoveryHeadingRealignCandidateConfirmations_ = 0;
+        return false;
+    }
+    const double candidateDelta = toPInPI(candidatePose.theta - currentPose.theta);
+    if (!std::isfinite(candidateDelta) ||
+        std::fabs(candidateDelta) > maxHeadingDelta + 1e-6) {
+        recoveryHeadingRealignCandidateConfirmations_ = 0;
+        return false;
+    }
+
+    const int requiredConfirmations = std::max(
+        1, static_cast<int>(get_parameter("recovery.heading_realign_confirmations").as_int()));
+    const double consistency = std::max(
+        0.0, get_parameter("recovery.heading_realign_consistency_rad").as_double());
+    if (recoveryHeadingRealignCandidateConfirmations_ == 0 ||
+        !fall_recovery_policy::areHeadingCandidatesConsistent(
+            recoveryHeadingRealignCandidateDelta_, candidateDelta, consistency)) {
+        recoveryHeadingRealignCandidateDelta_ = candidateDelta;
+        recoveryHeadingRealignCandidateConfirmations_ = 1;
+    } else {
+        recoveryHeadingRealignCandidateDelta_ = toPInPI(
+            recoveryHeadingRealignCandidateDelta_ +
+            0.5 * toPInPI(candidateDelta - recoveryHeadingRealignCandidateDelta_));
+        ++recoveryHeadingRealignCandidateConfirmations_;
+    }
+    if (recoveryHeadingRealignCandidateConfirmations_ < requiredConfirmations) {
+        return false;
+    }
+
+    const double headingDelta = recoveryHeadingRealignCandidateDelta_;
+    const double minHeadingDelta = std::max(
+        0.0, get_parameter("recovery.heading_realign_min_delta_rad").as_double());
+    recoveryHeadingRealignAttemptsRemaining_ = 0;
+    recoveryHeadingRealignCandidateConfirmations_ = 0;
+    if (std::fabs(headingDelta) < minHeadingDelta) {
+        return false;
+    }
+
+    const double correctedTheta = toPInPI(
+        currentPose.theta + cap(headingDelta, maxHeadingDelta, -maxHeadingDelta));
+    calibrateOdom(currentPose.x, currentPose.y, correctedTheta, false);
+    RCLCPP_INFO(
+        get_logger(),
+        "Post-recovery heading realigned by %.3f rad (residual=%.3f)",
+        headingDelta, residual);
+    return true;
 }
 
 void Brain::reanchorFrozenPoseToCurrentOdom(const Pose2D &targetPose)
@@ -1819,7 +3043,7 @@ void Brain::calibrateOdom(double x, double y, double theta, bool alignToVisionTi
 
     std::lock_guard<std::recursive_mutex> stateLock(brainStateMutex_);
 
-    updateFallLocalizationHoldState(isTrueFallRecoveryState(data->recoveryState));
+    updateFallLocalizationHoldState(isRecoveryLocalizationHoldRequired());
     if (isFallLocalizationHoldActive()) {
         reanchorFrozenPoseToCurrentOdom(fallLocalizationHoldPose_);
         fallLocalizationHoldOdomToField_ = data->odomToField;
@@ -2449,8 +3673,8 @@ void Brain::detectionsCallback(const vision_interface::msg::Detections &msg)
         {
             persons.push_back(obj);
 
-            // 为了调试方便, 可以在 config 中设置 treat_person_as_robot, 使得 Person 被当作 Robot 处理
-            if (config->treatPersonAsRobot)
+            // Treat Person detections as robot safety obstacles when avoid_person or treatPersonAsRobot is enabled.
+            if (config->treatPersonAsRobot || get_parameter("obstacle_avoidance.avoid_person").as_bool())
                 robots.push_back(obj);
         }
         if (obj.label == "Opponent")
@@ -2665,9 +3889,29 @@ void Brain::odometerCallback(const booster_interface::msg::Odometer &msg)
         // con el odómetro relativo sin sobreescribir robotPoseToField.
         reanchorFrozenPoseToCurrentOdom(data->robotPoseToField);
     } else {
-        updateFallLocalizationHoldState(isTrueFallRecoveryState(data->recoveryState));
+        if (recoveryPostGetupOdomSettleActive_) {
+            recoveryPostGetupOdomSamples_.push_back({callbackTime, data->robotPoseToOdom});
+            const double windowMs = std::max(
+                1.0, get_parameter("recovery.post_getup_odom_settle_window_ms").as_double());
+            const int64_t keepNs = static_cast<int64_t>(
+                std::max(2000.0, windowMs * 2.0) * 1e6);
+            while (!recoveryPostGetupOdomSamples_.empty() &&
+                   callbackTime.nanoseconds() -
+                       recoveryPostGetupOdomSamples_.front().stamp.nanoseconds() > keepNs) {
+                recoveryPostGetupOdomSamples_.pop_front();
+            }
+        }
+        if (fallLocalizationHoldActive_) {
+            fallLocalizationHoldPose_.theta =
+                fall_recovery_policy::fieldHeadingWithHeldTranslation(
+                    fallLocalizationHoldStartFieldTheta_,
+                    fallLocalizationHoldStartOdomTheta_,
+                    data->robotPoseToOdom.theta);
+        }
+        updatePostGetupOdomSettling(callbackTime);
+        updateFallLocalizationHoldState(isRecoveryLocalizationHoldRequired());
         if (isFallLocalizationHoldActive()) {
-            // 起身/倒地时底层 odom 可能跳变；保持最后可信的场地位姿，同时
+            // 起身/倒地及起身稳定窗口内冻结场地位移并仅继承航向增量，
             // 每帧重锚定 odom->field，使恢复后不会把跳变一次性带入场地坐标。
             reanchorFrozenPoseToCurrentOdom(fallLocalizationHoldPose_);
             fallLocalizationHoldOdomToField_ = data->odomToField;
@@ -2699,22 +3943,27 @@ void Brain::odometerCallback(const booster_interface::msg::Odometer &msg)
     transform.transform.rotation.z = q.z();
     transform.transform.rotation.w = q.w();
 
-    log->setTimeNow();
+    const bool logOdometry =
+        log->shouldLog("odometry_visual", config->rerunLogVisualHz);
+    if (logOdometry) {
+        log->setTimeNow();
 #ifdef BRAIN_ENABLE_RERUN
-    log->log("debug/odom_callback", rerun::TextLog(format("x: %.3f, y: %.3f, theta: %.3f update_count: %llu", data->robotPoseToOdom.x, data->robotPoseToOdom.y, data->robotPoseToOdom.theta, static_cast<unsigned long long>(data->odomUpdateCount))));
+        log->log("debug/odom_callback", rerun::TextLog(format("x: %.3f, y: %.3f, theta: %.3f update_count: %llu", data->robotPoseToOdom.x, data->robotPoseToOdom.y, data->robotPoseToOdom.theta, static_cast<unsigned long long>(data->odomUpdateCount))));
 #endif
+    }
     
     // 广播tf变换
     tf_broadcaster_->sendTransform(transform);
 
     // Log Odom 信息
-
-    log->setTimeNow();
-    auto color = 0x00FF00FF;
-    if (!data->tmImAlive) color = 0x006600FF;
-    else if (!data->tmImLead) color = 0x00CC00FF;
-    string label = format("Cost: %.1f", data->tmMyCost);
-    log->logRobot("field/robot", data->robotPoseToField, color, label, true);
+    if (logOdometry) {
+        log->setTimeNow();
+        auto color = 0x00FF00FF;
+        if (!data->tmImAlive) color = 0x006600FF;
+        else if (!data->tmImLead) color = 0x00CC00FF;
+        string label = format("Cost: %.1f", data->tmMyCost);
+        log->logRobot("field/robot", data->robotPoseToField, color, label, true);
+    }
 }
 
 void Brain::mujocoLocalizationCallback(const booster_interface::msg::Odometer &msg)
@@ -2743,11 +3992,32 @@ void Brain::lowStateCallback(const booster_interface::msg::LowState &msg)
 {
     std::lock_guard<std::recursive_mutex> stateLock(brainStateMutex_);
 
-    data->headYaw = msg.motor_state_serial[0].q;
-    data->headPitch = msg.motor_state_serial[1].q;
+    if (msg.motor_state_serial.size() >= 2) {
+        data->headYaw = msg.motor_state_serial[0].q;
+        data->headPitch = msg.motor_state_serial[1].q;
 #ifdef BRAIN_ENABLE_RERUN
-    log->log("debug/head_angles", rerun::TextLog(format("pitch: %.1f, yaw: %.1f", data->headYaw, data->headPitch)));
+        if (log->shouldLog("head_angles_debug", config->rerunLogDebugHz)) {
+            log->setTimeNow();
+            log->log("debug/head_angles", rerun::TextLog(format("pitch: %.1f, yaw: %.1f", data->headYaw, data->headPitch)));
+        }
 #endif
+    }
+
+    const double roll = msg.imu_state.rpy[0];
+    const double pitch = msg.imu_state.rpy[1];
+    const double gyroX = msg.imu_state.gyro[0];
+    const double gyroY = msg.imu_state.gyro[1];
+    const double gyroZ = msg.imu_state.gyro[2];
+    recoveryLatestImuValid_ =
+        std::isfinite(roll) && std::isfinite(pitch) &&
+        fall_recovery_policy::isFiniteGyro(gyroX, gyroY, gyroZ);
+    recoveryLatestImuRoll_ = roll;
+    recoveryLatestImuPitch_ = pitch;
+    recoveryLatestGyroMagnitude_ = recoveryLatestImuValid_
+        ? std::sqrt(gyroX * gyroX + gyroY * gyroY + gyroZ * gyroZ)
+        : std::numeric_limits<double>::infinity();
+    updateRecoveryLocalizationPreHold(roll, pitch);
+    updateFallLocalizationHoldState(isRecoveryLocalizationHoldRequired());
 }
 
 void Brain::imageCallback(const sensor_msgs::msg::Image &msg)
@@ -2882,9 +4152,12 @@ void Brain::recoveryStateCallback(const booster_interface::msg::RawBytesMsg &msg
 
         const bool wasRecovering = isTrueFallRecoveryState(previousState);
         const bool isRecovering = isTrueFallRecoveryState(this->data->recoveryState);
+        if (wasRecovering && !isRecovering) {
+            beginPostGetupOdomSettling(monotonicNow());
+        }
         if (wasRecovering && !isRecovering && fallLocalizationHoldActive_)
             reanchorFrozenPoseToCurrentOdom(fallLocalizationHoldPose_);
-        updateFallLocalizationHoldState(isRecovering);
+        updateFallLocalizationHoldState(isRecoveryLocalizationHoldRequired());
         if (isRecovering && !wasRecovering) {
             RCLCPP_WARN(get_logger(), "Recovery state entered: %u", static_cast<unsigned int>(recoveryState.state));
         }
@@ -3160,18 +4433,8 @@ vector<GameObject> Brain::getGameObjects(const vision_interface::msg::Detections
         gObj.boundingBox.ymax = obj.ymax;
         gObj.boundingBox.ymin = obj.ymin;
         gObj.confidence = obj.confidence;
-
-        // 深度优先
-        // if (obj.position.size() > 0 && !(obj.position[0] == 0 && obj.position[1] == 0))
-        // { // 深度测距成功， 以深度测距为准
-        //     gObj.posToRobot.x = obj.position[0];
-        //     gObj.posToRobot.y = obj.position[1];
-        // }
-        // else
-        // { // 深度测距失败，以投影距离为准
-        //     gObj.posToRobot.x = obj.position_projection[0];
-        //     gObj.posToRobot.y = obj.position_projection[1];
-        // } // 注意，z 值没有用到
+        gObj.fallen = obj.fallen;
+        gObj.fallenConfidence = obj.fallen_confidence;
 
         // 不用深度测距, 直接用投影距离
         if (obj.position_projection.size() >= 2) {
@@ -3188,6 +4451,47 @@ vector<GameObject> Brain::getGameObjects(const vision_interface::msg::Detections
             }
         } else {
             continue;
+        }
+        if (!std::isfinite(gObj.posToRobot.x) || !std::isfinite(gObj.posToRobot.y)) {
+            continue;
+        }
+
+        if (obj.position_projection_left.size() >= 2 &&
+            obj.position_projection_right.size() >= 2) {
+            gObj.obstacleLeftToRobot.x = obj.position_projection_left[0];
+            gObj.obstacleLeftToRobot.y = obj.position_projection_left[1];
+            gObj.obstacleRightToRobot.x = obj.position_projection_right[0];
+            gObj.obstacleRightToRobot.y = obj.position_projection_right[1];
+            gObj.obstacleFootprintValid =
+                std::isfinite(gObj.obstacleLeftToRobot.x) &&
+                std::isfinite(gObj.obstacleLeftToRobot.y) &&
+                std::isfinite(gObj.obstacleRightToRobot.x) &&
+                std::isfinite(gObj.obstacleRightToRobot.y) &&
+                gObj.obstacleLeftToRobot.x > 0.0 &&
+                gObj.obstacleRightToRobot.x > 0.0;
+            if (gObj.obstacleFootprintValid) {
+                double unusedTheta = 0.0;
+                transCoord(
+                    gObj.obstacleLeftToRobot.x,
+                    gObj.obstacleLeftToRobot.y,
+                    0.0,
+                    data->robotPoseToField.x,
+                    data->robotPoseToField.y,
+                    data->robotPoseToField.theta,
+                    gObj.obstacleLeftToField.x,
+                    gObj.obstacleLeftToField.y,
+                    unusedTheta);
+                transCoord(
+                    gObj.obstacleRightToRobot.x,
+                    gObj.obstacleRightToRobot.y,
+                    0.0,
+                    data->robotPoseToField.x,
+                    data->robotPoseToField.y,
+                    data->robotPoseToField.theta,
+                    gObj.obstacleRightToField.x,
+                    gObj.obstacleRightToField.y,
+                    unusedTheta);
+            }
         }
 
         // 计算角度
@@ -3282,6 +4586,7 @@ void Brain::detectProcessBalls(const vector<GameObject> &ballObjs)
     if (indexRealBall >= 0)
     { // 检测到球了
         data->ballDetected = true;
+        data->ballEverDetected = true;
 
         data->ball = ballObjs[indexRealBall];
         data->ball.confidence = bestConfidence;
@@ -3427,42 +4732,181 @@ void Brain::detectProcessGoalposts(const vector<GameObject> &goalpostObjs)
 
 
 void Brain::detectProcessRobots(const vector<GameObject> &robotObjs) {
-    // auto robots = data->getRobots();
+    auto robots = data->getRobots();
+    vector<bool> matched(robots.size(), false);
+    vector<GameObject> robotsNew;
 
-    // for (int i = 0; i < robotObjs.size(); i++) {
-    //     auto rbt = robotObjs[i];
-    //     if (rbt.confidence < 50) continue;
+    const double kMatchDistance = std::max(
+        0.1, get_parameter("obstacle_avoidance.robot_match_distance").as_double());
+    const double kMergeDistance = std::max(
+        0.0, get_parameter("obstacle_avoidance.robot_merge_distance").as_double());
+    const double kMemoryMsecs = std::max(
+        0.0, get_parameter("obstacle_avoidance.robot_obstacle_memory_msecs").as_double());
+    const double kRobotMinConfidence = std::clamp(
+        get_parameter("obstacle_avoidance.robot_min_confidence").as_double(), 0.0, 100.0);
+    const double trackingAlpha = std::clamp(
+        get_parameter("obstacle_avoidance.robot_tracking_alpha").as_double(), 0.0, 1.0);
+    const double uprightDistance = std::max(
+        0.0, get_parameter("obstacle_avoidance.robot_obstacle_distance").as_double());
+    const double fallenDistance = std::max(
+        0.0, get_parameter("obstacle_avoidance.fallen_robot_distance").as_double());
+    const double uprightRadius = std::max(
+        0.0, get_parameter("obstacle_avoidance.upright_robot_radius").as_double());
+    const double fallenRadius = std::max(
+        0.0, get_parameter("obstacle_avoidance.fallen_robot_radius").as_double());
+    const double maxRobotRange = std::max(
+        uprightDistance + uprightRadius,
+        fallenDistance + fallenRadius);
+    const double maxFootprintWidth = std::max(
+        0.0, get_parameter("obstacle_avoidance.max_robot_footprint_width").as_double());
 
-    //     // find nearest robot in memory
-    //     double minDist = 1e6; 
-    //     int minIndex = -1;
-    //     for (int j = 0; j < robots.size(); j++) {
-    //         auto rm = robots[j];
-    //         double dist = norm(rm.posToField.x - rbt.posToField.x, rm.posToField.y - rbt.posToField.y);
-    //         if (dist < minDist) {
-    //             minDist = dist; 
-    //             minIndex = j;
-    //         }
-    //     }
-    //     // prtDebug(format("minDist = %.2f", minDist));
-    //     if (minDist < 0.5) { // 认为是同一个机器人
-    //         robots[minIndex] = rbt;
-    //     } else { // 认为是不同的机器人
-    //         robots.push_back(rbt);
-    //     }
-    // }
-    // // 注意这里不清理已经看不见的机器人, 而是在 updateMemory 中进行处理.
-
-    vector<GameObject> robots = {};
-    for (int i = 0; i < robotObjs.size(); i++) {
-        auto rbt = robotObjs[i];
-        if (rbt.confidence < 50) continue;
-        
-        // else
-        robots.push_back(rbt);
+    vector<GameObject> validDetections;
+    validDetections.reserve(robotObjs.size());
+    for (auto robot : robotObjs) {
+        const double bboxWidth = robot.boundingBox.xmax - robot.boundingBox.xmin;
+        const double bboxHeight = robot.boundingBox.ymax - robot.boundingBox.ymin;
+        const bool validBox =
+            std::isfinite(robot.boundingBox.xmin) &&
+            std::isfinite(robot.boundingBox.xmax) &&
+            std::isfinite(robot.boundingBox.ymin) &&
+            std::isfinite(robot.boundingBox.ymax) &&
+            bboxWidth >= 2.0 && bboxHeight >= 2.0;
+        const double range = std::hypot(
+            robot.posToField.x - data->robotPoseToField.x,
+            robot.posToField.y - data->robotPoseToField.y);
+        if (!std::isfinite(robot.confidence) ||
+            robot.confidence < kRobotMinConfidence ||
+            !std::isfinite(robot.posToRobot.x) ||
+            !std::isfinite(robot.posToRobot.y) ||
+            robot.posToRobot.x <= 0.0 ||
+            !std::isfinite(range) || range > maxRobotRange ||
+            !validBox) {
+            continue;
+        }
+        if (robot.obstacleFootprintValid) {
+            const double width = std::hypot(
+                robot.obstacleLeftToField.x - robot.obstacleRightToField.x,
+                robot.obstacleLeftToField.y - robot.obstacleRightToField.y);
+            const double midpointError = std::hypot(
+                0.5 * (robot.obstacleLeftToField.x + robot.obstacleRightToField.x) - robot.posToField.x,
+                0.5 * (robot.obstacleLeftToField.y + robot.obstacleRightToField.y) - robot.posToField.y);
+            if (!std::isfinite(width) || width < 0.05 ||
+                (maxFootprintWidth > 0.0 && width > maxFootprintWidth) ||
+                !std::isfinite(midpointError) || midpointError > 1.5) {
+                robot.obstacleFootprintValid = false;
+            }
+        }
+        validDetections.push_back(robot);
     }
 
-    data->setRobots(robots);
+    const auto mergeNearbyRobots = [&](const vector<GameObject> &input) {
+        vector<robot_obstacle_policy::Position2D> positions;
+        positions.reserve(input.size());
+        for (const auto &robot : input) {
+            positions.push_back({robot.posToField.x, robot.posToField.y});
+        }
+        const auto clusters = robot_obstacle_policy::clusterNearbyPositions(positions, kMergeDistance);
+        vector<GameObject> mergedRobots;
+        mergedRobots.reserve(clusters.size());
+        for (const auto &cluster : clusters) {
+            if (cluster.empty()) continue;
+            std::size_t representative = cluster.front();
+            for (const std::size_t index : cluster) {
+                const auto &candidate = input[index];
+                const auto &current = input[representative];
+                if (candidate.timePoint.nanoseconds() > current.timePoint.nanoseconds() ||
+                    (candidate.timePoint.nanoseconds() == current.timePoint.nanoseconds() &&
+                     candidate.confidence > current.confidence)) {
+                    representative = index;
+                }
+            }
+            GameObject merged = input[representative];
+            for (const std::size_t index : cluster) {
+                const auto &candidate = input[index];
+                merged.obstacleSeenCount = std::max(merged.obstacleSeenCount, candidate.obstacleSeenCount);
+                merged.obstacleMissedCount = std::min(merged.obstacleMissedCount, candidate.obstacleMissedCount);
+                if (candidate.fallenConfidence > merged.fallenConfidence) {
+                    merged.fallenConfidence = candidate.fallenConfidence;
+                    merged.fallen = candidate.fallen;
+                }
+                if (std::fabs(candidate.uprightScore) > std::fabs(merged.uprightScore)) {
+                    merged.uprightScore = candidate.uprightScore;
+                    merged.fallen = candidate.fallen;
+                }
+            }
+            mergedRobots.push_back(std::move(merged));
+        }
+        return mergedRobots;
+    };
+
+    validDetections = mergeNearbyRobots(validDetections);
+
+    vector<robot_obstacle_policy::Position2D> detectionPositions;
+    detectionPositions.reserve(validDetections.size());
+    for (const auto &robot : validDetections) {
+        detectionPositions.push_back({robot.posToField.x, robot.posToField.y});
+    }
+    vector<robot_obstacle_policy::Position2D> trackPositions;
+    trackPositions.reserve(robots.size());
+    const double invalidPosition = std::numeric_limits<double>::quiet_NaN();
+    for (const auto &robot : robots) {
+        const double ageMs = msecsSince(robot.timePoint);
+        if (std::isfinite(ageMs) && ageMs >= -50.0 && ageMs <= kMemoryMsecs) {
+            trackPositions.push_back({robot.posToField.x, robot.posToField.y});
+        } else {
+            trackPositions.push_back({invalidPosition, invalidPosition});
+        }
+    }
+    const vector<int> detectionMatches = robot_obstacle_policy::matchNearestTracks(
+        detectionPositions, trackPositions, kMatchDistance);
+
+    for (size_t detectionIndex = 0; detectionIndex < validDetections.size(); ++detectionIndex) {
+        auto robot = validDetections[detectionIndex];
+        const int minIndex = detectionMatches[detectionIndex];
+        const bool hasMatch = minIndex >= 0;
+        if (hasMatch) {
+            matched[minIndex] = true;
+            const GameObject &previous = robots[minIndex];
+            robot.posToField.x = trackingAlpha * robot.posToField.x +
+                (1.0 - trackingAlpha) * previous.posToField.x;
+            robot.posToField.y = trackingAlpha * robot.posToField.y +
+                (1.0 - trackingAlpha) * previous.posToField.y;
+            if (robot.obstacleFootprintValid && previous.obstacleFootprintValid) {
+                robot.obstacleLeftToField.x = trackingAlpha * robot.obstacleLeftToField.x +
+                    (1.0 - trackingAlpha) * previous.obstacleLeftToField.x;
+                robot.obstacleLeftToField.y = trackingAlpha * robot.obstacleLeftToField.y +
+                    (1.0 - trackingAlpha) * previous.obstacleLeftToField.y;
+                robot.obstacleRightToField.x = trackingAlpha * robot.obstacleRightToField.x +
+                    (1.0 - trackingAlpha) * previous.obstacleRightToField.x;
+                robot.obstacleRightToField.y = trackingAlpha * robot.obstacleRightToField.y +
+                    (1.0 - trackingAlpha) * previous.obstacleRightToField.y;
+            } else if (!robot.obstacleFootprintValid && previous.obstacleFootprintValid) {
+                robot.obstacleLeftToField = previous.obstacleLeftToField;
+                robot.obstacleRightToField = previous.obstacleRightToField;
+                robot.obstacleFootprintValid = true;
+            }
+            robot.obstacleSeenCount = previous.obstacleSeenCount == std::numeric_limits<uint32_t>::max()
+                ? previous.obstacleSeenCount
+                : previous.obstacleSeenCount + 1;
+            updateRelativePos(robot);
+        }
+        const double oldScore = hasMatch ? robots[minIndex].uprightScore : 0.0;
+        const bool oldFallen = hasMatch ? robots[minIndex].fallen : false;
+        const auto temporalState = fallen_robot_avoidance_policy::updateTemporalFallenState(
+            oldScore, oldFallen, robot.fallen, robot.fallenConfidence);
+        robot.uprightScore = temporalState.uprightScore;
+        robot.fallen = temporalState.fallen;
+        robotsNew.push_back(robot);
+    }
+
+    for (size_t i = 0; i < robots.size(); ++i) {
+        const double ageMs = msecsSince(robots[i].timePoint);
+        if (!matched[i] && std::isfinite(ageMs) && ageMs >= -50.0 && ageMs < kMemoryMsecs) {
+            robotsNew.push_back(robots[i]);
+        }
+    }
+
+    data->setRobots(mergeNearbyRobots(robotsNew));
 }
 
 
@@ -3519,6 +4963,8 @@ void Brain::detectProcessVisionBox(const vision_interface::msg::Detections &msg)
 
 void Brain::logVisionBox(const rclcpp::Time &timePoint) {
 #ifdef BRAIN_ENABLE_RERUN
+    if (!log->shouldLog("vision_box_visual", config->rerunLogVisualHz))
+        return;
     if (data->visionBox.posToField.size() >= 10) {
         auto v = data->visionBox.posToField;
 
@@ -3543,6 +4989,8 @@ void Brain::logVisionBox(const rclcpp::Time &timePoint) {
 
 void Brain::logDetection(const vector<GameObject> &gameObjects, bool logBoundingBox) {
 #ifdef BRAIN_ENABLE_RERUN
+    if (!log->shouldLog("detection_visual", config->rerunLogVisualHz))
+        return;
     if (gameObjects.size() == 0) {
         if (logBoundingBox) log->log("image/detection_boxes", rerun::Clear::FLAT);
         log->log("field/detection_points", rerun::Clear::FLAT);
@@ -3645,6 +5093,8 @@ void Brain::logDetection(const vector<GameObject> &gameObjects, bool logBounding
 
 void Brain::logMemRobots() {
 #ifdef BRAIN_ENABLE_RERUN
+    if (!log->shouldLog("memory_robots_visual", config->rerunLogVisualHz))
+        return;
     auto rbts = data->getRobots();
     // prtDebug(format("logMemRobots called, robotsize = %d", rbts.size()), RED_CODE);
 
@@ -3685,6 +5135,8 @@ void Brain::logMemRobots() {
 
 void Brain::logObstacles() {
 #ifdef BRAIN_ENABLE_RERUN
+    if (!log->shouldLog("obstacles_visual", config->rerunLogVisualHz))
+        return;
     // log->setTimeNow();
     // time is set on the outside
     
@@ -3849,6 +5301,14 @@ void Brain::updateRelativePos(GameObject &obj) {
     obj.range = norm(obj.posToRobot.x, obj.posToRobot.y);
     obj.yawToRobot = atan2(obj.posToRobot.y, obj.posToRobot.x);
     obj.pitchToRobot = pitchToGroundObject(config->robotHeight, obj.range);
+    if (obj.obstacleFootprintValid) {
+        const Pose2D leftR = data->field2robot({obj.obstacleLeftToField.x, obj.obstacleLeftToField.y, 0.0});
+        const Pose2D rightR = data->field2robot({obj.obstacleRightToField.x, obj.obstacleRightToField.y, 0.0});
+        obj.obstacleLeftToRobot.x = leftR.x;
+        obj.obstacleLeftToRobot.y = leftR.y;
+        obj.obstacleRightToRobot.x = rightR.x;
+        obj.obstacleRightToRobot.y = rightR.y;
+    }
 }
 
 void Brain::updateFieldPos(GameObject &obj) {
@@ -3862,6 +5322,14 @@ void Brain::updateFieldPos(GameObject &obj) {
     obj.range = norm(obj.posToRobot.x, obj.posToRobot.y);
     obj.yawToRobot = atan2(obj.posToRobot.y, obj.posToRobot.x);
     obj.pitchToRobot = pitchToGroundObject(config->robotHeight, obj.range);
+    if (obj.obstacleFootprintValid) {
+        const Pose2D leftR = data->field2robot({obj.obstacleLeftToField.x, obj.obstacleLeftToField.y, 0.0});
+        const Pose2D rightR = data->field2robot({obj.obstacleRightToField.x, obj.obstacleRightToField.y, 0.0});
+        obj.obstacleLeftToRobot.x = leftR.x;
+        obj.obstacleLeftToRobot.y = leftR.y;
+        obj.obstacleRightToRobot.x = rightR.x;
+        obj.obstacleRightToRobot.y = rightR.y;
+    }
 }
 
 void Brain::depthImageCallback(const sensor_msgs::msg::Image &msg)
@@ -3991,51 +5459,87 @@ void Brain::depthImageCallback(const sensor_msgs::msg::Image &msg)
 
         auto obs_old = data->getObstacles();
         vector<GameObject> obs_new = {};
+        vector<bool> oldObstacleMatched(obs_old.size(), false);
+        const uint32_t clearFrames = static_cast<uint32_t>(std::clamp<int64_t>(
+            get_parameter("obstacle_avoidance.depth_clear_frames").as_int(),
+            int64_t{1}, int64_t{100}));
+        const auto depthObsNow = monotonicNow();
 
-        // 本次看到的记入 obstables
+        // 本次看到的记入 obstacles，并与旧网格做确认帧数累计
         for (int i = 0; i < grid_x_count; i++) {
             for (int j = 0; j < grid_y_count; j++) {
                 if (grid_occupied[i][j] > 0) {
                     GameObject obj;
                     obj.label = "Obstacle";
-                    obj.timePoint = monotonicNow();
+                    obj.timePoint = depthObsNow;
                     obj.posToRobot.x = x_min + (i + 0.5) * grid_size;
                     obj.posToRobot.y = y_min + (j + 0.5) * grid_size;
                     obj.confidence = grid_occupied[i][j];
                     updateFieldPos(obj);
+                    double nearestOldDistance = std::numeric_limits<double>::infinity();
+                    size_t nearestOldIndex = 0;
+                    const GameObject *nearestOld = nullptr;
+                    for (size_t oldIndex = 0; oldIndex < obs_old.size(); ++oldIndex) {
+                        if (oldObstacleMatched[oldIndex]) continue;
+                        const auto &old = obs_old[oldIndex];
+                        if (old.label != "Obstacle") continue;
+                        const double oldDistance = std::hypot(
+                            old.posToField.x - obj.posToField.x,
+                            old.posToField.y - obj.posToField.y);
+                        if (std::isfinite(oldDistance) &&
+                            oldDistance < 0.75 * grid_size &&
+                            oldDistance < nearestOldDistance) {
+                            nearestOldDistance = oldDistance;
+                            nearestOld = &old;
+                            nearestOldIndex = oldIndex;
+                        }
+                    }
+                    if (nearestOld != nullptr) {
+                        oldObstacleMatched[nearestOldIndex] = true;
+                        obj.obstacleSeenCount = robot_obstacle_policy::nextDepthSeenCount(
+                            nearestOld->obstacleSeenCount);
+                    }
                     obs_new.push_back(obj);
                 }
             }
         }
 
-        // 清理旧 obstacle
+        // 清理旧 obstacle，视野内允许短时丢帧迟滞
+        const double viewYaw = data->headYaw;
         for (int i = 0; i < obs_old.size(); i++) {
-           // 先把当前视野范围内的旧 obstacle 清空, 注意角度只是粗略计算, 并通过 offset 适当扩大了一些范围.
-            double visionLeft = data->headYaw + config->camAngleX / 2;
-            double visionRight = data->headYaw - config->camAngleX / 2;
             auto obs = obs_old[i];
             const double offset = 0.20;
-            double obsYawLeft = atan2(obs.posToRobot.y - offset, obs.posToRobot.x + offset);
-            double obsYawRight = atan2(obs.posToRobot.y + offset, obs.posToRobot.x + offset);
-            if (obsYawLeft < visionLeft && obsYawRight > visionRight) continue; 
+            const double obsYaw = std::atan2(obs.posToRobot.y, obs.posToRobot.x);
+            const double obsHalfAngle = std::atan2(offset, std::max(1e-3, obs.posToRobot.x - offset));
+            const double viewHalfAngle = std::max(0.0, config->camAngleX * 0.5) + obsHalfAngle;
 
-            // 如果旧的 obs 与新的 obs 太过接近, 则认为旧的 obs 已经不存在, 防止边界情况下 obs 堆积
             bool found = false;
             for (int j = 0; j < obs_new.size(); j++) {
                 auto obs_n = obs_new[j];
                 double dist = norm(obs.posToRobot.x - obs_n.posToRobot.x, obs.posToRobot.y - obs_n.posToRobot.y);
-                if (dist < 0.5 * grid_size) {
+                if (dist < 0.75 * grid_size) {
                     found = true;
                     break;
                 }
             }
             if (found) continue;
 
-            // else
+            if (std::fabs(toPInPI(obsYaw - viewYaw)) < viewHalfAngle) {
+                if (obs.label == "Obstacle") {
+                    obs.obstacleMissedCount = robot_obstacle_policy::nextDepthMissedCount(
+                        obs.obstacleMissedCount);
+                    if (!robot_obstacle_policy::retainMissedDepthCell(
+                            obs.obstacleMissedCount - 1, clearFrames)) {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+
             obs_new.push_back(obs);
         }
 
-        
         data->setObstacles(obs_new); // note: 此处不清空超时的旧 obstacles, 而在 tick 中清理
         log->setTimeFromHeader(msg.header);
 #ifdef BRAIN_ENABLE_RERUN
@@ -4048,34 +5552,369 @@ void Brain::depthImageCallback(const sensor_msgs::msg::Image &msg)
     }
 }
 
-double Brain::distToObstacle(double angle) {
-    auto obs = data->getObstacles();
-    double minDist = 1e9;
-    // double obstacleThreshold = static_cast<double>(config->obstacleThreshold);
-    double obstacleThreshold = static_cast<double>(get_parameter("obstacle_avoidance.occupancy_threshold").as_int());
+void Brain::configureObstacleAvoidanceLogger()
+{
+    const bool enabled = get_parameter("obstacle_avoidance.log_enable").as_bool();
+    if (!enabled) {
+        obstacleAvoidanceLogger_.reset();
+        return;
+    }
+    const std::string path = get_parameter("obstacle_avoidance.log_path").as_string();
+    const double maxHz = get_parameter("obstacle_avoidance.log_hz").as_double();
+    const double maxMb = std::max(0.1, get_parameter("obstacle_avoidance.log_max_size_mb").as_double());
+    const std::uintmax_t maxBytes = static_cast<std::uintmax_t>(maxMb * 1024.0 * 1024.0);
+    const std::size_t maxRotatedFiles = static_cast<std::size_t>(std::max<int64_t>(
+        0, get_parameter("obstacle_avoidance.log_max_files").as_int()));
+    obstacleAvoidanceLogger_ = std::make_unique<ObstacleAvoidanceLogger>(
+        path, maxHz, maxBytes, maxRotatedFiles);
+}
 
-    double collisionThreshold = config->collisionThreshold;
+void Brain::logObstacleAvoidance(ObstacleAvoidanceLogRecord record)
+{
+    if (!obstacleAvoidanceLogger_ || !obstacleAvoidanceLogger_->enabled()) return;
+    if (!obstacleAvoidanceLogger_->shouldLog(record.source, record.reason)) return;
+    record.rosTimeNs = get_clock()->now().nanoseconds();
+    record.robotX = data->robotPoseToField.x;
+    record.robotY = data->robotPoseToField.y;
+    record.robotTheta = data->robotPoseToField.theta;
+    obstacleAvoidanceLogger_->log(record);
+}
+
+double Brain::robotObstacleRadius(const GameObject &robot) const
+{
+    const char *parameterName = robot.fallen
+        ? "obstacle_avoidance.fallen_robot_radius"
+        : "obstacle_avoidance.upright_robot_radius";
+    const double configuredRadius = std::max(0.0, get_parameter(parameterName).as_double());
+    if (!robot.obstacleFootprintValid) return configuredRadius;
+
+    const double footprintWidth = std::hypot(
+        robot.obstacleLeftToRobot.x - robot.obstacleRightToRobot.x,
+        robot.obstacleLeftToRobot.y - robot.obstacleRightToRobot.y);
+    if (!std::isfinite(footprintWidth)) return configuredRadius;
+    const double maxFootprintWidth = std::max(
+        0.0, get_parameter("obstacle_avoidance.max_robot_footprint_width").as_double());
+    const double maxIncrease = std::max(
+        0.0, get_parameter("obstacle_avoidance.max_robot_footprint_radius_increase").as_double());
+    return std::min(
+        configuredRadius + maxIncrease,
+        std::max(configuredRadius, 0.5 * std::min(footprintWidth, maxFootprintWidth)));
+}
+
+double Brain::selfRobotCollisionRadius() const
+{
+    const double configuredRadius = get_parameter("obstacle_avoidance.self_robot_radius").as_double();
+    return std::isfinite(configuredRadius) ? std::max(0.0, configuredRadius) : 0.0;
+}
+
+double Brain::robotObstacleMinimumDistance() const
+{
+    const double configuredDistance = get_parameter("obstacle_avoidance.robot_obstacle_min_distance").as_double();
+    return std::isfinite(configuredDistance) ? std::max(0.0, configuredDistance) : 0.0;
+}
+
+Point Brain::robotObstacleCenterToRobot(const GameObject &robot) const
+{
+    if (!robot.obstacleFootprintValid) return robot.posToRobot;
+    const double centerFieldX = 0.5 * (robot.obstacleLeftToField.x + robot.obstacleRightToField.x);
+    const double centerFieldY = 0.5 * (robot.obstacleLeftToField.y + robot.obstacleRightToField.y);
+    if (!std::isfinite(centerFieldX) || !std::isfinite(centerFieldY)) return robot.posToRobot;
+    const Pose2D centerRobot = data->field2robot(Pose2D{centerFieldX, centerFieldY, 0.0});
+    if (!std::isfinite(centerRobot.x) || !std::isfinite(centerRobot.y)) return robot.posToRobot;
+    return Point{centerRobot.x, centerRobot.y, 0.0};
+}
+
+robot_path_planner_policy::PathPlan Brain::planRobotPath(
+    double goalX,
+    double goalY,
+    double extraClearance,
+    double previousSide,
+    bool preferPreviousSide,
+    bool hardLockPreviousSide) const
+{
+    const uint32_t confirmFrames = static_cast<uint32_t>(std::clamp<int64_t>(
+        get_parameter("obstacle_avoidance.robot_confirm_frames").as_int(),
+        int64_t{1}, int64_t{100}));
+    const double uprightDistance = std::max(
+        0.0, get_parameter("obstacle_avoidance.robot_obstacle_distance").as_double());
+    const double fallenDistance = std::max(
+        0.0, get_parameter("obstacle_avoidance.fallen_robot_distance").as_double());
+    const double configuredClearance = std::max(
+        0.0, get_parameter("obstacle_avoidance.robot_path_clearance").as_double());
+    if (!std::isfinite(extraClearance) || extraClearance < 0.0) {
+        extraClearance = configuredClearance;
+    }
+
+    const double selfRadius = selfRobotCollisionRadius();
+    const double minimumRobotDistance = robotObstacleMinimumDistance();
+    std::vector<robot_path_planner_policy::CircleObstacle> obstacles;
+    for (const auto &robot : data->getRobots()) {
+        if (robot.obstacleSeenCount < confirmFrames) continue;
+        const Point center = robotObstacleCenterToRobot(robot);
+        const double robotDistance = std::hypot(center.x, center.y);
+        if (!std::isfinite(center.x) || !std::isfinite(center.y) ||
+            !std::isfinite(robotDistance) ||
+            robotDistance <= minimumRobotDistance ||
+            robotDistance > std::max(uprightDistance, fallenDistance) + 1.0) {
+            continue;
+        }
+        const double radius = robotObstacleRadius(robot) + selfRadius;
+        const double rangeLimit = robot.fallen ? fallenDistance : uprightDistance;
+        if (!std::isfinite(radius) || radius <= 0.0 ||
+            robotDistance - radius > rangeLimit + 1.0) {
+            continue;
+        }
+        obstacles.push_back({{center.x, center.y}, radius});
+    }
+
+    const double switchPenalty = std::max(
+        0.0, get_parameter("obstacle_avoidance.robot_avoidance_switch_penalty").as_double());
+    return robot_path_planner_policy::planPath(
+        {goalX, goalY},
+        obstacles,
+        extraClearance,
+        previousSide,
+        preferPreviousSide,
+        switchPenalty,
+        0.25,
+        hardLockPreviousSide);
+}
+
+bool Brain::findFallenRobotOnPath(
+    double pathAngle,
+    GameObject &nearestRobot,
+    double *entryDistance,
+    const GameObject *ignoredRobot)
+{
+    const double maxDistance = std::max(
+        0.0, get_parameter("obstacle_avoidance.fallen_robot_distance").as_double());
+    constexpr double robotClearance = 0.0;
+    const double selfRadius = selfRobotCollisionRadius();
+    const double minimumRobotDistance = robotObstacleMinimumDistance();
+    const uint32_t robotConfirmFrames = static_cast<uint32_t>(std::clamp<int64_t>(
+        get_parameter("obstacle_avoidance.robot_confirm_frames").as_int(),
+        int64_t{1}, int64_t{100}));
+    double nearestEntry = std::numeric_limits<double>::infinity();
+    bool found = false;
+
+    for (const auto &robot : data->getRobots()) {
+        if (!robot.fallen || robot.obstacleSeenCount < robotConfirmFrames) continue;
+        if (ignoredRobot != nullptr &&
+            std::hypot(
+                robot.posToField.x - ignoredRobot->posToField.x,
+                robot.posToField.y - ignoredRobot->posToField.y) < 0.2) {
+            continue;
+        }
+        const Point center = robotObstacleCenterToRobot(robot);
+        if (!std::isfinite(center.x) || !std::isfinite(center.y) ||
+            std::hypot(center.x, center.y) <= minimumRobotDistance) {
+            continue;
+        }
+        const auto intersection = fallen_robot_avoidance_policy::intersectsPath(
+            center.x, center.y, pathAngle, maxDistance, robotClearance,
+            robotObstacleRadius(robot) + selfRadius);
+        if (intersection.intersects && intersection.entryDistance < nearestEntry) {
+            nearestEntry = intersection.entryDistance;
+            nearestRobot = robot;
+            found = true;
+        }
+    }
+
+    if (entryDistance != nullptr) {
+        *entryDistance = found ? nearestEntry : std::numeric_limits<double>::infinity();
+    }
+    return found;
+}
+
+bool Brain::isFallenRobotVisualKickExitEnabled() const
+{
+    return get_parameter("obstacle_avoidance.enable_fallen_robot_visual_kick_exit").as_bool();
+}
+
+bool Brain::hasFallenRobotInVisualKickZone(GameObject *nearestRobot)
+{
+    constexpr double kPi = 3.14159265358979323846;
+    const double maxDistance = std::max(
+        0.0, get_parameter("obstacle_avoidance.fallen_robot_distance").as_double());
+    const double halfAngle = std::clamp(
+        get_parameter("obstacle_avoidance.fallen_robot_angle").as_double(), 0.0, kPi);
+    const uint32_t robotConfirmFrames = static_cast<uint32_t>(std::clamp<int64_t>(
+        get_parameter("obstacle_avoidance.robot_confirm_frames").as_int(),
+        int64_t{1}, int64_t{100}));
+    const double selfRadius = selfRobotCollisionRadius();
+    const double minimumRobotDistance = robotObstacleMinimumDistance();
+    double nearestDistance = std::numeric_limits<double>::infinity();
+    bool found = false;
+
+    for (const auto &robot : data->getRobots()) {
+        const Point center = robotObstacleCenterToRobot(robot);
+        if (!robot.fallen ||
+            robot.obstacleSeenCount < robotConfirmFrames ||
+            !std::isfinite(center.x) || !std::isfinite(center.y) ||
+            std::hypot(center.x, center.y) <= minimumRobotDistance ||
+            !fallen_robot_avoidance_policy::intersectsForwardSector(
+                center.x, center.y, maxDistance, halfAngle,
+                robotObstacleRadius(robot) + selfRadius)) {
+            continue;
+        }
+        const double distance = std::max(
+            0.0, std::hypot(center.x, center.y) - robotObstacleRadius(robot) - selfRadius);
+        if (distance < nearestDistance) {
+            nearestDistance = distance;
+            if (nearestRobot != nullptr) *nearestRobot = robot;
+            found = true;
+        }
+    }
+    return found;
+}
+
+double Brain::distToObstacle(double angle, const GameObject *ignoredFallenRobot)
+{
+    return distToObstacleImpl(angle, ignoredFallenRobot, true);
+}
+
+double Brain::distToDepthObstacle(double angle)
+{
+    return distToObstacleImpl(angle, nullptr, false);
+}
+
+double Brain::distToObstacleImpl(
+    double angle,
+    const GameObject *ignoredFallenRobot,
+    bool includeRecognizedRobots)
+{
+    if (!std::isfinite(angle)) return 0.0;
+    angle = toPInPI(angle);
+    auto obs = data->getObstacles();
+    const auto robots = data->getRobots();
+    double minDist = 1e9;
+    const double obstacleThreshold = std::max(
+        0.0, static_cast<double>(get_parameter("obstacle_avoidance.occupancy_threshold").as_int()));
+    const double obstacleMemoryMsecs = std::max(
+        0.0, get_parameter("obstacle_avoidance.obstacle_memory_msecs").as_double());
+    const bool ballObstacleEnabled = get_parameter("obstacle_avoidance.enable_ball_obstacle").as_bool();
+    const double ballObstacleRadius = std::max(
+        0.0, get_parameter("obstacle_avoidance.ball_obstacle_radius").as_double());
+    const double ballObstacleMaxAgeMsecs = std::max(
+        0.0, get_parameter("obstacle_avoidance.ball_obstacle_max_age_msecs").as_double());
+    const double collisionThreshold = std::isfinite(config->collisionThreshold)
+        ? std::max(0.0, config->collisionThreshold)
+        : 0.0;
+    const double robotDepthFusionDistance = std::max(
+        0.0, get_parameter("obstacle_avoidance.robot_depth_fusion_distance").as_double());
+    const double robotDepthFusionMaxAgeMsecs = std::max(
+        0.0, get_parameter("obstacle_avoidance.robot_depth_fusion_max_age_msecs").as_double());
+    const uint32_t depthConfirmFrames = static_cast<uint32_t>(std::clamp<int64_t>(
+        get_parameter("obstacle_avoidance.depth_confirm_frames").as_int(),
+        int64_t{1}, int64_t{100}));
+    const uint32_t robotConfirmFrames = static_cast<uint32_t>(std::clamp<int64_t>(
+        get_parameter("obstacle_avoidance.robot_confirm_frames").as_int(),
+        int64_t{1}, int64_t{100}));
+    const double uprightRobotDistance = std::max(
+        0.0, get_parameter("obstacle_avoidance.robot_obstacle_distance").as_double());
+    const double fallenRobotDistance = std::max(
+        0.0, get_parameter("obstacle_avoidance.fallen_robot_distance").as_double());
+    const double selfRadius = selfRobotCollisionRadius();
+    const double minimumRobotDistance = robotObstacleMinimumDistance();
+    const double effectiveCollisionThreshold = collisionThreshold + selfRadius;
+
+    const auto robotCoversDepthObstacle = [&](const GameObject &obstacle) {
+        for (const auto &robot : robots) {
+            if (robot.obstacleSeenCount < robotConfirmFrames ||
+                msecsSince(robot.timePoint) > robotDepthFusionMaxAgeMsecs) {
+                continue;
+            }
+            const Point center = robotObstacleCenterToRobot(robot);
+            const double robotDistance = std::hypot(center.x, center.y);
+            const double robotRangeLimit = robot.fallen ? fallenRobotDistance : uprightRobotDistance;
+            if (!std::isfinite(robotDistance) ||
+                robotDistance <= minimumRobotDistance ||
+                robotDistance - robotObstacleRadius(robot) > robotRangeLimit) {
+                continue;
+            }
+            const double footprintWidth = std::hypot(
+                robot.obstacleLeftToRobot.x - robot.obstacleRightToRobot.x,
+                robot.obstacleLeftToRobot.y - robot.obstacleRightToRobot.y);
+            if (robot_obstacle_policy::coversDepthPoint(
+                    {center.x, center.y},
+                    {obstacle.posToRobot.x, obstacle.posToRobot.y},
+                    std::atan2(center.y, center.x),
+                    robotObstacleRadius(robot),
+                    robotDepthFusionDistance,
+                    robot.obstacleFootprintValid,
+                    footprintWidth)) {
+                return true;
+            }
+        }
+        return false;
+    };
 
     for (int i = 0; i < obs.size(); i++) {
-        if (obs[i].confidence < obstacleThreshold) continue;
-
-        auto o = obs[i];
-        Line line = {
-            0, 0,
-            cos(angle) * 100, sin(angle) * 100
-        };
-        double perpDist = fabs(pointPerpDistToLine(Point2D{o.posToRobot.x, o.posToRobot.y}, line));
-        if (perpDist < collisionThreshold) {
-            double dist = innerProduct(vector<double>{o.posToRobot.x, o.posToRobot.y}, vector<double>{cos(angle), sin(angle)});
-            if (dist > 0 && dist < minDist) {
-                minDist = dist;
+        const auto &storedObstacle = obs[i];
+        if (storedObstacle.label == "Ball") {
+            if (!ballObstacleEnabled || msecsSince(storedObstacle.timePoint) > ballObstacleMaxAgeMsecs) {
+                continue;
             }
+            const auto intersection = fallen_robot_avoidance_policy::intersectsPath(
+                storedObstacle.posToRobot.x, storedObstacle.posToRobot.y,
+                angle, 1e6, 0.0, ballObstacleRadius + selfRadius);
+            if (intersection.intersects) {
+                minDist = std::min(minDist, intersection.entryDistance);
+            }
+            continue;
+        }
+        if (storedObstacle.label != "Obstacle" ||
+            msecsSince(storedObstacle.timePoint) > obstacleMemoryMsecs ||
+            storedObstacle.confidence < obstacleThreshold ||
+            storedObstacle.obstacleSeenCount < depthConfirmFrames) {
+            continue;
+        }
+
+        auto o = storedObstacle;
+        if (robotCoversDepthObstacle(o)) continue;
+        Line line = {0, 0, cos(angle) * 100, sin(angle) * 100};
+        double perpDist = fabs(pointPerpDistToLine(Point2D{o.posToRobot.x, o.posToRobot.y}, line));
+        if (perpDist < effectiveCollisionThreshold) {
+            double dist = innerProduct(vector<double>{o.posToRobot.x, o.posToRobot.y}, vector<double>{cos(angle), sin(angle)});
+            const double collisionDistance = std::max(0.0, dist - selfRadius);
+            if (dist > 0 && collisionDistance < minDist) {
+                minDist = collisionDistance;
+            }
+        }
+    }
+
+    if (!includeRecognizedRobots) return minDist;
+
+    for (const auto &robot : robots) {
+        if (robot.obstacleSeenCount < robotConfirmFrames) continue;
+        if (ignoredFallenRobot != nullptr && robot.fallen &&
+            std::hypot(
+                robot.posToField.x - ignoredFallenRobot->posToField.x,
+                robot.posToField.y - ignoredFallenRobot->posToField.y) < 0.2) {
+            continue;
+        }
+        const Point center = robotObstacleCenterToRobot(robot);
+        if (!std::isfinite(center.x) || !std::isfinite(center.y) ||
+            std::hypot(center.x, center.y) <= minimumRobotDistance) {
+            continue;
+        }
+        const auto intersection = fallen_robot_avoidance_policy::intersectsPath(
+            center.x, center.y, angle,
+            robot.fallen ? fallenRobotDistance : uprightRobotDistance,
+            0.0, robotObstacleRadius(robot) + selfRadius);
+        if (intersection.intersects) {
+            minDist = std::min(minDist, intersection.entryDistance);
         }
     }
     return minDist;
 }
 
 vector<double> Brain::findSafeDirections(double startAngle, double safeDist, double step) {
+    if (!std::isfinite(startAngle) || !std::isfinite(safeDist) ||
+        !std::isfinite(step) || step <= 1e-4) {
+        return vector<double>{0.0, 0.0, 0.0, 0.0};
+    }
+    step = std::min(step, M_PI / 2.0);
     double safeAngleLeft = startAngle;
     double safeAngleRight = startAngle;
     double leftFound = 0;
@@ -4099,20 +5938,50 @@ vector<double> Brain::findSafeDirections(double startAngle, double safeDist, dou
 }
 
 double Brain::calcAvoidDir(double startAngle, double safeDist) {
+    if (!std::isfinite(startAngle) || !std::isfinite(safeDist)) return 0.0;
+    if (distToObstacle(startAngle) > safeDist) {
+        return toPInPI(startAngle);
+    }
     auto res = findSafeDirections(startAngle, safeDist);
     bool leftFound = res[0] > 0.5;
     bool rightFound = res[2] > 0.5;
     double angleLeft = res[1];
-    double angleRight = res[3]; 
-    double determinedAngle = 0;
+    double angleRight = res[3];
+    double determinedAngle = 0.0;
     if (leftFound && rightFound) {
-        determinedAngle = fabs(angleLeft) < fabs(angleRight) ? angleLeft : angleRight;
+        const double leftOffset = std::fabs(toPInPI(angleLeft - startAngle));
+        const double rightOffset = std::fabs(toPInPI(angleRight - startAngle));
+        const double switchMargin = std::max(
+            0.0, get_parameter("obstacle_avoidance.avoidance_direction_switch_margin").as_double());
+        const double lockMsecs = std::max(
+            0.0, get_parameter("obstacle_avoidance.avoidance_direction_lock_msecs").as_double());
+        const double lastAge = msecsSince(lastAvoidanceDirectionAt_);
+        const bool lockActive =
+            std::fabs(lastAvoidanceDirection_) > 0.1 &&
+            std::isfinite(lastAge) && lastAge >= 0.0 && lastAge < lockMsecs;
+        if (lockActive) {
+            if (lastAvoidanceDirection_ > 0.0) {
+                determinedAngle = (rightOffset + switchMargin < leftOffset) ? angleRight : angleLeft;
+            } else {
+                determinedAngle = (leftOffset + switchMargin < rightOffset) ? angleLeft : angleRight;
+            }
+        } else {
+            determinedAngle = leftOffset <= rightOffset ? angleLeft : angleRight;
+        }
     } else if (leftFound) {
         determinedAngle = angleLeft;
     } else if (rightFound) {
         determinedAngle = angleRight;
     } else {
-        return 0;
+        return 0.0;
+    }
+    const double signedOffset = toPInPI(determinedAngle - startAngle);
+    if (std::fabs(signedOffset) > 0.05) {
+        const double newSide = std::copysign(1.0, signedOffset);
+        if (newSide * lastAvoidanceDirection_ <= 0.0) {
+            lastAvoidanceDirection_ = newSide;
+            lastAvoidanceDirectionAt_ = monotonicNow();
+        }
     }
     return toPInPI(determinedAngle);
 }
@@ -4517,6 +6386,8 @@ char Brain::headingChar(double theta) const
 // ------------------------------------------------------ 调试 log 相关 ------------------------------------------------------
 void Brain::logObstacleDistance() {
 #ifdef BRAIN_ENABLE_RERUN
+    if (!log->shouldLog("obstacle_distance_visual", config->rerunLogVisualHz))
+        return;
     log->setTimeNow();
 
     // log obstacle distance for test
@@ -4545,6 +6416,8 @@ void Brain::logObstacleDistance() {
 
 void Brain::logLags() {
 #ifdef BRAIN_ENABLE_RERUN
+    if (!log->shouldLog("lags_visual", config->rerunLogVisualHz))
+        return;
     log->setTimeNow();
     auto color = 0x00FF00FF;
     

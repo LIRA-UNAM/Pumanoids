@@ -1,6 +1,10 @@
 #pragma once
 
+#include <chrono>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <std_msgs/msg/header.hpp>
 #ifdef BRAIN_ENABLE_RERUN
 #include <rerun.hpp>
@@ -39,11 +43,32 @@ public:
     // 使用 ROS 消息头的采集时间戳对齐 Rerun 时间轴；头无效时显式回退到节点 ROS 时钟
     void setTimeFromHeader(const std_msgs::msg::Header &header);
 
+    // Rerun 日志是否已开启，便于调用方跳过高开销可视化构造
+    bool enabled() const { return enable_log_tcp || enable_log_file; }
+
+    // 按通道限频；max_hz <= 0 表示不限频
+    bool shouldLog(std::string_view throttle_key, double max_hz);
+
+    template <typename... Ts>
+    inline void logThrottled(
+        std::string_view throttle_key,
+        double max_hz,
+        string_view entity_path,
+        const Ts &...archetypes_or_collections)
+    {
+        if (shouldLog(throttle_key, max_hz)) {
+            log(entity_path, archetypes_or_collections...);
+        }
+    }
+
     // 暴露 rerun::RecordingStream 一样的接口
     template <typename... Ts>
     inline void log(string_view entity_path, const Ts &...archetypes_or_collections) const
     {
 #ifdef BRAIN_ENABLE_RERUN
+        if (!enabled()) {
+            return;
+        }
         if (enable_log_tcp) {
             log_tcp.log(entity_path, archetypes_or_collections...);
         }
@@ -80,4 +105,6 @@ private:
     rerun::RecordingStream log_tcp;
     rerun::RecordingStream log_file;
 #endif
+    std::mutex rate_limit_mutex_;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> last_log_times_;
 };

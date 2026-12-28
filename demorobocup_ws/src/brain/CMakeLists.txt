@@ -173,6 +173,30 @@ if(BUILD_TESTING)
   ament_target_dependencies(test_header_time_sync rclcpp)
   target_compile_features(test_header_time_sync PRIVATE cxx_std_17)
   add_test(NAME test_header_time_sync COMMAND test_header_time_sync)
+
+  foreach(_policy_test
+    robot_obstacle_policy_test
+    robot_path_planner_policy_test
+    fallen_robot_avoidance_policy_test
+    assist_strategy_policy_test
+    ball_search_policy_test
+    freekick_policy_test
+    fall_recovery_policy_test
+  )
+    add_executable(${_policy_test} test/${_policy_test}.cpp)
+    target_include_directories(${_policy_test} PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(${_policy_test} PRIVATE cxx_std_17)
+    add_test(NAME ${_policy_test} COMMAND ${_policy_test})
+  endforeach()
+
+  add_executable(obstacle_avoidance_logger_test
+    test/obstacle_avoidance_logger_test.cpp
+    src/obstacle_avoidance_logger.cpp)
+  target_include_directories(obstacle_avoidance_logger_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_features(obstacle_avoidance_logger_test PRIVATE cxx_std_17)
+  add_test(NAME obstacle_avoidance_logger_test COMMAND obstacle_avoidance_logger_test)
 endif()
 
 ament_package()

@@ -105,6 +105,38 @@ brain_node:
         goalie_distance_tie_margin: 0.15
         goalie_fallback_use_gc_goalie: true # 通信暂时不完整时优先沿用裁判机守门员，避免错误球员跑向门前
         goalie_attack_handoff: true
+        leader_switch_cost_margin: 0.75
+        leader_switch_cost_ratio: 0.90
+        leader_switch_confirm_ms: 350.0
+        leader_min_hold_ms: 1000.0
+        leader_ownerless_fallback_ms: 1500.0
+        assist_shadow_side_hold_ms: 1800.0
+        assist_slot_switch_penalty: 25.0
+        assist_anchor_switch_penalty: 60.0
+        assist_lane_cross_penalty: 35.0
+        assist_path_cross_penalty: 20.0
+        assist_target_deadband: 0.25
+        assist_anchor_deadband: 0.40
+        assist_anchor_hold_ms: 1500.0
+        assist_avoid_obstacles: true
+        assist_teammate_position_clearance: 0.85
+        assist_teammate_path_clearance: 0.60
+        assist_yield_timeout_ms: 2500.0
+        assist_waypoint_lock_ms: 800.0
+        assist_waypoint_ttl_ms: 4000.0
+        assist_waypoint_no_progress_ms: 1500.0
+        tactical_packet_timeout_ms: 2000.0
+      search:
+        initial_spin_secs: 6.0
+        waypoint_scan_secs: 4.0
+        waypoint_timeout_secs: 14.0
+        last_observation_max_age_secs: 20.0
+        vx_limit: 0.65
+        vy_limit: 0.35
+        vtheta_limit: 1.0
+        arrival_tolerance: 0.65
+      freekick:
+        execution_timeout_ms: 10000.0
       far_set_play_search:
         enable: true                 # 任一方门球/角球很远且看不到球时，先去球应出现的半场搜索
         trigger_x: 0.5               # 越过中线至少 0.5 m 才算进入目标半场，避免在中线附近反复切换
@@ -119,29 +151,67 @@ brain_node:
         side_margin: 0.2             # 让位时在通道边缘外再留出的余量 (m)
 
     obstacle_avoidance:
-      depth_sample_step: 16 
-      obstacle_min_height: 0.3 
-      grid_size: 0.2 
-      max_x: 3.0 
-      max_y: 5.0 
-      exclusion_x: 0.4 
-      exclusion_y: 0.5 
-      ball_exclusion_radius: 0.0 
-      ball_exclusion_height: 0.3 
-      occupancy_threshold: 20 
-      collision_threshold: 0.3 
-      safe_distance: 1.0 
-      avoid_secs: 2.0 
-      enable_freekick_avoid: true 
-      freekick_start_placing_safe_distance: 0.5 
-      freekick_start_placing_avoid_secs: 1.5 
-      obstacle_memory_msecs: 500. 
-      avoid_during_kick: false 
-      kick_ao_safe_dist: 1.5 
-      kick_ao_use_shoot: false 
-      avoid_during_chase: false 
-      chase_ao_safe_dist: 1.5 
-      always_turn_left: false 
+      depth_sample_step: 16
+      depth_confirm_frames: 2
+      depth_clear_frames: 2
+      obstacle_min_height: 0.3
+      grid_size: 0.2
+      max_x: 3.0
+      max_y: 5.0
+      exclusion_x: 0.4
+      exclusion_y: 0.5
+      ball_exclusion_radius: 0.0
+      ball_exclusion_height: 0.3
+      occupancy_threshold: 20
+      collision_threshold: 0.3
+      self_robot_radius: 0.35
+      safe_distance: 1.0
+      avoid_secs: 2.0
+      enable_freekick_avoid: true
+      enable_ball_obstacle: true
+      ball_obstacle_radius: 0.28
+      ball_obstacle_max_age_msecs: 500.0
+      avoid_person: true
+      freekick_start_placing_safe_distance: 0.5
+      freekick_start_placing_avoid_secs: 1.5
+      obstacle_memory_msecs: 500.0
+      robot_obstacle_memory_msecs: 1000.0
+      robot_confirm_frames: 2
+      robot_match_distance: 0.7
+      robot_merge_distance: 0.30
+      robot_min_confidence: 40.0
+      robot_tracking_alpha: 0.65
+      robot_obstacle_distance: 3.5
+      robot_obstacle_min_distance: 0.20
+      robot_depth_fusion_distance: 0.50
+      robot_depth_fusion_max_age_msecs: 250.0
+      upright_robot_radius: 0.45
+      fallen_robot_radius: 0.70
+      max_robot_footprint_width: 1.5
+      max_robot_footprint_radius_increase: 0.15
+      robot_path_clearance: 0.12
+      robot_avoidance_speed: 0.85
+      robot_avoidance_min_speed: 0.25
+      robot_avoidance_min_vy: 0.15
+      robot_avoidance_reverse_speed: 0.35
+      robot_avoidance_switch_penalty: 0.8
+      avoidance_direction_lock_msecs: 1500.0
+      avoidance_direction_switch_margin: 0.20
+      blocked_recovery_turn_rate: 0.50
+      fallen_robot_distance: 2.8
+      fallen_robot_angle: 0.7853981633974483
+      enable_fallen_robot_visual_kick_exit: true
+      log_enable: false
+      log_path: "obstacle_avoidance.log"
+      log_hz: 5.0
+      log_max_size_mb: 10.0
+      log_max_files: 3
+      avoid_during_kick: false
+      kick_ao_safe_dist: 1.5
+      kick_ao_use_shoot: false
+      avoid_during_chase: true
+      chase_ao_safe_dist: 1.5
+      always_turn_left: false
 
     RLVisionKick:
       visual_kick_version: kV2 # kV1 | kV2 修改此参数可更改visualkick调用版本
@@ -160,10 +230,28 @@ brain_node:
       log_dir: "/home/booster/Workspace/rrlog" # 本地 log 存储路径, 会在此路径下生成以时间为开头的文件
       max_log_file_mins: 5.0 # 本地 log 最长多少分钟就分片存储. 太大的文件会导致读的时候死机.
       img_interval: 1 #每多少帧图像 log 一次, 如果希望更好的实时性或减少日志大小, 可以调高这个值. 但会造成 log 的时间精度降低.
+      visual_hz: 20.0 # 2D/3D 可视化通道限频
+      timeseries_hz: 10.0 # 标量时间序列通道限频
+      debug_hz: 5.0 # 文本调试日志通道限频
     
     recovery:
       retry_max_count: 2
       get_up_version: kV2 # kV1 | kV2
+      post_getup_odom_settle_minimum_ms: 3500.0
+      post_getup_odom_settle_window_ms: 750.0
+      post_getup_odom_settle_maximum_ms: 7500.0
+      post_getup_odom_settle_max_xy_range_m: 0.015
+      post_getup_odom_settle_max_theta_range_deg: 0.75
+      post_getup_odom_settle_max_tilt_rad: 0.30
+      post_getup_odom_settle_max_gyro_rad_per_sec: 0.35
+      heading_realign_window_ms: 9000
+      heading_realign_attempts: 18
+      heading_realign_interval_ms: 300
+      heading_realign_confirmations: 2
+      heading_realign_max_delta_rad: 1.85
+      heading_realign_min_delta_rad: 0.20
+      heading_realign_consistency_rad: 0.25
+      heading_realign_max_candidate_pos_m: 2.5
 
     vision:
       image_topic: "/boostercamera/head/rgb" #相机topic统一命名，topic名称不需更改

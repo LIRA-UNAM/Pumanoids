@@ -48,6 +48,8 @@
 #include "robot_client.h"
 #include "ball_state_estimator.h"
 #include "goalkeeper/goalkeeper_manager.h"
+#include "robot_path_planner_policy.h"
+#include "obstacle_avoidance_logger.h"
 
 
 using namespace std;
@@ -253,7 +255,39 @@ public:
      * 
      * @return double, 碰撞距离
      */
-    double distToObstacle(double angle);
+    double distToObstacle(double angle, const GameObject *ignoredFallenRobot = nullptr);
+    double distToDepthObstacle(double angle);
+    double robotObstacleRadius(const GameObject &robot) const;
+    double selfRobotCollisionRadius() const;
+    double robotObstacleMinimumDistance() const;
+    Point robotObstacleCenterToRobot(const GameObject &robot) const;
+    robot_path_planner_policy::PathPlan planRobotPath(
+        double goalX,
+        double goalY,
+        double extraClearance = -1.0,
+        double previousSide = 0.0,
+        bool preferPreviousSide = false,
+        bool hardLockPreviousSide = false) const;
+    bool findFallenRobotOnPath(
+        double pathAngle,
+        GameObject &nearestRobot,
+        double *entryDistance = nullptr,
+        const GameObject *ignoredRobot = nullptr);
+    bool isFallenRobotVisualKickExitEnabled() const;
+    bool hasFallenRobotInVisualKickZone(GameObject *nearestRobot = nullptr);
+    void logObstacleAvoidance(ObstacleAvoidanceLogRecord record);
+    double monotonicElapsedMs(const rclcpp::Time &timePoint) const;
+    void updateFreeKickPlan();
+    bool isFreeKickExecutionActive() const;
+    bool isFreeKickPlannedActor() const;
+    void notifyFreeKickStarted();
+    bool isFallLocalizationHoldActive() const;
+    bool isRecoveryLocalizationHoldRequired() const;
+    bool isPostRecoveryHeadingRealignActive();
+    bool beginPostRecoveryHeadingRealignAttempt();
+    bool applyPostRecoveryHeadingRealignCandidate(
+        const Pose2D &candidatePose, double residual);
+    void notifyFreeKickCompleted();
 
     /**
      * @brief 计算前方角度范围x米内是否有障碍物
@@ -294,7 +328,6 @@ private:
     mutable std::recursive_mutex brainStateMutex_;
 
     void updateFallLocalizationHoldState(bool holdActive);
-    bool isFallLocalizationHoldActive() const;
     bool isTrueFallRecoveryState(RobotRecoveryState state) const;
     void reanchorFrozenPoseToCurrentOdom(const Pose2D &targetPose);
     void updateObjectsFieldPosLocked();
@@ -404,9 +437,36 @@ private:
     std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
 
     // 倒地/起身期间里程计仍继续接收，但不允许它把场地坐标系拉跳。
+    struct PostGetupOdomSample {
+        rclcpp::Time stamp{0, 0, RCL_STEADY_TIME};
+        Pose2D pose{};
+    };
+    void updateRecoveryLocalizationPreHold(double roll, double pitch);
+    void beginPostGetupOdomSettling(const rclcpp::Time &now);
+    void updatePostGetupOdomSettling(const rclcpp::Time &now);
     bool fallLocalizationHoldActive_ = false;
+    bool fallLocalizationHoldFromTrueRecovery_ = false;
     Pose2D fallLocalizationHoldPose_ = {};
     Pose2D fallLocalizationHoldOdomToField_ = {};
+    double fallLocalizationHoldStartFieldTheta_ = 0.0;
+    double fallLocalizationHoldStartOdomTheta_ = 0.0;
+    bool recoveryLocalizationPreHoldActive_ = false;
+    rclcpp::Time recoveryLocalizationPreHoldReleaseCandidateAt_{0, 0, RCL_STEADY_TIME};
+    bool recoveryPostGetupOdomSettleActive_ = false;
+    bool recoveryPostGetupOdomSettleTimedOut_ = false;
+    rclcpp::Time recoveryPostGetupOdomSettleStartedAt_{0, 0, RCL_STEADY_TIME};
+    std::string recoveryPostGetupOdomSettleReason_ = "inactive";
+    std::deque<PostGetupOdomSample> recoveryPostGetupOdomSamples_;
+    bool recoveryLatestImuValid_ = false;
+    double recoveryLatestImuRoll_ = 0.0;
+    double recoveryLatestImuPitch_ = 0.0;
+    double recoveryLatestGyroMagnitude_ = 0.0;
+    rclcpp::Time recoveryLocalizationReleasedAt_{0, 0, RCL_STEADY_TIME};
+    rclcpp::Time recoveryHeadingRealignLastAttemptAt_{0, 0, RCL_STEADY_TIME};
+    int recoveryHeadingRealignAttemptsRemaining_ = 0;
+    bool recoveryHeadingRealignAttemptInFlight_ = false;
+    double recoveryHeadingRealignCandidateDelta_ = 0.0;
+    int recoveryHeadingRealignCandidateConfirmations_ = 0;
     bool mujocoLocalizationReceived_ = false;
 
     bool lowFrequencyStatusEnable_ = false;
@@ -429,7 +489,16 @@ private:
     rclcpp::Time sdkRobotModeTime_;
     std::string sdkRobotModeError_ = "no_response_yet";
     bool lowFrequencyStatusBallSeenOnce_ = false;
+    double distToObstacleImpl(
+        double angle,
+        const GameObject *ignoredFallenRobot,
+        bool includeRecognizedRobots);
+    void configureObstacleAvoidanceLogger();
+
     mutable rclcpp::Clock steadyClock_{RCL_STEADY_TIME};
     bool useSimTime_ = false;
     brain_time::HeaderTimeSync headerTimeSync_{};
+    double lastAvoidanceDirection_ = 0.0;
+    rclcpp::Time lastAvoidanceDirectionAt_{0, 0, RCL_STEADY_TIME};
+    std::unique_ptr<ObstacleAvoidanceLogger> obstacleAvoidanceLogger_;
 };

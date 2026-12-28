@@ -234,7 +234,22 @@ public:
     NodeStatus onRunning() override;
     void onHalted() override;
 private:
+    enum class Phase
+    {
+        InitialSweep,
+        Transit,
+        WaypointSweep,
+    };
+
     double _turnDir = 1.0;
+    Phase _phase = Phase::InitialSweep;
+    rclcpp::Time _phaseStartTime{0, 0, RCL_STEADY_TIME};
+    std::vector<Pose2D> _waypoints;
+    std::size_t _waypointIndex = 0;
+    int _setPlayKind = 0;
+    bool _ourSetPlay = false;
+    int _searcherIndex = 0;
+    int _searcherCount = 1;
     Brain *brain;
 };
 
@@ -288,6 +303,9 @@ private:
     Brain *brain;
     string _state;
     double _dir = 1.0;
+    bool _avoidActive = false;
+    double _avoidSide = 0.0;
+    rclcpp::Time _avoidUntil;
 };
 
 // 补充 Chase 变体定义

@@ -77,7 +77,17 @@ struct GameObject
     BoundingBox boundingBox;     // 物体在摄像头中的识别框, 左上角为 0 点, 向右为 x, 向下为 y
     Point2D precisePixelPoint;   // 物体的精确像素点位置, 仅地面标志点有这一数据
     double confidence = 0.0;     // 识别的置信度, 对 obstacle 来说, 是大于 0 的数字, 代表障碍网格中高于阈值的点数
+    bool fallen = false;         // 识别到的机器人是否可能倒地
+    double fallenConfidence = 0.0; // 单帧倒地置信度 [0, 1]
+    double uprightScore = 0.0;   // 多帧姿态证据: 正为站立, 负为倒地
     Point posToRobot;            // 物体在机器人本体坐标系的的位置, 位置为 2D, 忽略 z 值.
+    Point obstacleLeftToRobot;   // 机器人障碍物左边界在地面坐标系的位置
+    Point obstacleRightToRobot;  // 机器人障碍物右边界在地面坐标系的位置
+    Point obstacleLeftToField;
+    Point obstacleRightToField;
+    bool obstacleFootprintValid = false;
+    uint32_t obstacleSeenCount = 1;
+    uint32_t obstacleMissedCount = 0;
 
     // --- 在 processDetectedObject 函数中计算获得 ---
     Point posToField;                                 // 物体在物体场坐标系的的位置, 位置为 2D, 忽略 z 值. x 向前, y 向左.
@@ -223,3 +233,39 @@ enum class RobotRecoveryState {
     HAS_FALLEN = 2,
     IS_GETTING_UP = 3
 };
+
+enum class AssistSlot : uint8_t {
+    UNASSIGNED = 0,
+    COVER_MID = 1,
+    SHADOW_SUPPORT = 2,
+    ANCHOR_COVER = 3,
+    WIDE_OUTLET = 4,
+};
+
+inline const char *assistSlotName(AssistSlot slot) {
+    switch (slot) {
+    case AssistSlot::COVER_MID: return "COVER_MID";
+    case AssistSlot::SHADOW_SUPPORT: return "SHADOW_SUPPORT";
+    case AssistSlot::ANCHOR_COVER: return "ANCHOR_COVER";
+    case AssistSlot::WIDE_OUTLET: return "WIDE_OUTLET";
+    case AssistSlot::UNASSIGNED:
+    default:
+        return "NONE";
+    }
+}
+
+enum class AssistPhase : uint8_t {
+    HOLD = 0,
+    YIELD_LANE = 1,
+    TRANSIT_SLOT = 2,
+};
+
+inline const char *assistPhaseName(AssistPhase phase) {
+    switch (phase) {
+    case AssistPhase::YIELD_LANE: return "YIELD_LANE";
+    case AssistPhase::TRANSIT_SLOT: return "TRANSIT_SLOT";
+    case AssistPhase::HOLD:
+    default:
+        return "HOLD";
+    }
+}

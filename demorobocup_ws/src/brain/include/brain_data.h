@@ -12,8 +12,21 @@
 
 #include "locator.h"
 #include "types.h"
+#include "freekick_policy.h"
 #include "RoboCupGameControlData.h"
 #include "buffer.h"
+
+struct FreeKickPlanState
+{
+    freekick_policy::Type type = freekick_policy::Type::None;
+    freekick_policy::Phase phase = freekick_policy::Phase::Inactive;
+    bool ourRestart = false;
+    int kickerId = 0;
+    int receiverId = 0;
+    Point ballSnapshot{0.0, 0.0, 0.0};
+    Point passTarget{0.0, 0.0, 0.0};
+    rclcpp::Time executionStartedAt{0, 0, RCL_STEADY_TIME};
+};
 
 using namespace std;
 
@@ -58,6 +71,7 @@ public:
 
     // 足球
     bool ballDetected = false;    // 当前摄像头是否识别到了足球
+    bool ballEverDetected = false; // 本次运行是否至少检测到过一次球
     GameObject ball{};              // 球的各项信息记录, 包含位置, boundingbox 等
     GameObject tmBall{};            // 队友传来的球的信息
     double robotBallAngleToField = 0.0; // 机器人到球的向量, 在球场坐标系中与 X 轴的夹角, (-PI,PI]
@@ -184,6 +198,38 @@ public:
     Point goalieVisualKickTargetField{0.0, 0.0, 0.0};
     int goalkeeperPlayerId = 0; // 裁判机指定的守门员，0 表示未知
     int activeGoaliePlayerId = 0; // 当前动态选举/交接后实际承担守门职责的球员
+
+    // 5v5 协同站位、控球权滞回与任意球配合状态（所有计时均使用 monotonicNow）
+    mutable std::mutex cooperationMutex;
+    int tmBallOwnerId = 0;
+    int tmPreviousBallOwnerId = 0;
+    rclcpp::Time tmOwnerAdoptedAt{0, 0, RCL_STEADY_TIME};
+    int tmPendingBallOwnerId = 0;
+    rclcpp::Time tmPendingOwnerSince{0, 0, RCL_STEADY_TIME};
+    rclcpp::Time tmOwnerlessSince{0, 0, RCL_STEADY_TIME};
+    int tmFormationShadowSide = 1;
+    rclcpp::Time tmFormationShadowSideChangedAt{0, 0, RCL_STEADY_TIME};
+    uint32_t tmFormationRosterMask = 0;
+    std::array<AssistSlot, HL_MAX_NUM_PLAYERS> tmAssistSlots{};
+    AssistSlot tmMyAssistSlot = AssistSlot::UNASSIGNED;
+    AssistPhase tmAssistPhase = AssistPhase::HOLD;
+    rclcpp::Time tmAssistPhaseChangedAt{0, 0, RCL_STEADY_TIME};
+    Pose2D tmAssistTarget{};
+    bool tmAssistTargetValid = false;
+    rclcpp::Time tmAssistTargetUpdatedAt{0, 0, RCL_STEADY_TIME};
+    Pose2D tmAssistWaypoint{};
+    bool tmAssistWaypointValid = false;
+    rclcpp::Time tmAssistWaypointLockedAt{0, 0, RCL_STEADY_TIME};
+    rclcpp::Time tmAssistWaypointLastProgressAt{0, 0, RCL_STEADY_TIME};
+    double tmAssistWaypointBestDistance = 1e9;
+    int tmAssistYieldSide = 0;
+    double tmAssistYieldTimeoutMs = 0.0;
+    bool tmAssistYieldRouteExtended = false;
+    int tmAssistWaypointFailureCount = 0;
+    Point tmFormationBall{};
+    Pose2D tmFormationLeaderPose{};
+    double tmFormationKickDir = 0.0;
+    FreeKickPlanState freeKickPlan{};
 
     // 通讯相关
     int discoveryMsgId = 0;

@@ -399,6 +399,10 @@ All Rerun entities share the single `"time"` timeline on the node's ROS clock
 - **State and debug logs** (`field/robot`, `field/ball`, `debug/*`) use
   `BrainLog::setTimeNow()` (`get_clock()->now()`), matching `timestamp_sec` in
   `/brain/goalkeeper/status`.
+- **Per-channel rate throttling** (`rerunLog.visual_hz: 20.0`,
+  `rerunLog.timeseries_hz: 10.0`, `rerunLog.debug_hz: 5.0`) limits high-frequency
+  callbacks (`BrainLog::shouldLog`) without altering timeline alignment or
+  skipping event logs.
 - **Internal timers, filters, and timeouts** use `Brain::monotonicNow()`
   (`RCL_STEADY_TIME` when `use_sim_time=false`, `/clock` when `use_sim_time=true`)
   together with `HeaderTimeSync` (`utils/header_time_sync.h`), so delayed
@@ -412,6 +416,81 @@ clock unit tests:
 ```bash
 uvx --python /usr/bin/python3 --from rerun-sdk==0.20.3 rerun rrd print -v /tmp/pumanoids-rerun/<recording>.rrd | grep -E 'entity_path: "/(image/img|image/detection_boxes|field/robot|field/ball)"' -A 8
 ctest --test-dir build/brain --output-on-failure -R "test_kick_geometry|test_goalkeeper_policies|test_header_time_sync"
+```
+
+---
+
+## 6. Upgraded Navigation, 5v5 Teamplay, Fall Recovery, and Perception Sync
+
+This branch (`upgrade_demo_pumasim`) integrates key gameplay and robustness
+upgrades alongside the modular T1/K1 goalkeeper v2:
+
+- **RoboCup-legal passive stereo & RGB-first perception**:
+  - `vision` keeps `use_depth: false` in `vision.yaml`, `vision_t1.yaml`, and
+    `vision_k1.yaml` (ball, aerial monocular ball estimation, landmarks, robot
+    footprint, and fallen classification all run on pure RGB).
+  - On physical robots, `scripts/start_realsense.sh` disables the active IR
+    emitter (`depth_module.emitter_enabled:=0`) so any optional short-range
+    (`< 3 m`) obstacle depth grid in `brain` runs strictly in passive stereo
+    mode, with confirm/clear frame hysteresis (`depth_confirm_frames`,
+    `depth_clear_frames`) and deduplication against RGB robot tracks.
+- **RGB robot obstacle avoidance & visibility-graph path planner**:
+  - `vision_node` projects bottom-left/bottom-right ground footprints
+    (`position_projection_left`, `position_projection_right`) and classifies
+    `fallen` / `fallen_confidence` on `Opponent`/`Person` detections from RGB.
+  - `brain` tracks multi-frame robot obstacles (`robot_obstacle_policy.h`),
+    plans detours around upright and fallen robots with a 2D visibility graph
+    (`robot_path_planner_policy.h`, `fallen_robot_avoidance_policy.h`), protects
+    `RLVisionKick` against fallen robots, and supports structured JSONL
+    avoidance logging (`obstacle_avoidance.log_enable`).
+- **5v5 semantic formation, leader hysteresis, region ball search & freekick**:
+  - `Brain::handleCooperation()` applies cost-margin/ratio/confirmation
+    hysteresis (`strategy.cooperation.leader_*`) to prevent leader flapping and
+    assigns deterministic `COVER_MID` / `SHADOW_SUPPORT` / `ANCHOR_COVER` /
+    `WIDE_OUTLET` slots (`assist_strategy_policy.h`) with protected leader/kick
+    lanes and lane-yield routing in `Assist::tick()`.
+  - `RobotFindBall` walks distributed field/set-play waypoints
+    (`ball_search_policy.h`) after `strategy.search.initial_spin_secs` without
+    sightings (goalkeepers remain on-spot).
+  - `freekick_policy.h` coordinates direct/indirect restart execution, pass
+    target selection, timeouts, and `auto_visual_kick` gating.
+- **Fall recovery localization protection (`fall_recovery_policy.h`)**:
+  - IMU tilt pre-hold freezes field translation before motor fall recovery
+    triggers, post-getup odometry settling waits for a quiet upright window
+    (`recovery.post_getup_odom_settle_*`), and a post-recovery visual
+    `heading_realign` window (`recovery.heading_realign_*`) corrects heading
+    drift safely.
+- **SLERP head-pose synchronization (`/head_pose_stamped`)**:
+  - `pumasim_booster_bridge` publishes simulator-timestamped `PoseStamped` on
+    `/head_pose_stamped` (remapped per robot in multi-robot launches) alongside
+    legacy `/head_pose`.
+  - `vision` `DataSyncer` performs quaternion SLERP interpolation within
+    `head_pose.max_interpolation_gap_ms` (`40 ms`) with automatic fallback to
+    raw `/head_pose` on legacy drivers.
+
+### Reproducible validation commands
+
+From `demorobocup_ws` (in WSL Ubuntu 24.04 with ROS 2 Jazzy, `install/setup.bash`,
+and PumaSim's Fast DDS SHM profile sourced):
+
+```bash
+# C++ unit tests (brain: 11/11, vision: 4/4)
+ctest --test-dir build/brain --output-on-failure \
+  -R "test_kick_geometry|test_goalkeeper_policies|test_header_time_sync|robot_obstacle_policy_test|robot_path_planner_policy_test|fallen_robot_avoidance_policy_test|obstacle_avoidance_logger_test|assist_strategy_policy_test|ball_search_policy_test|freekick_policy_test|fall_recovery_policy_test"
+ctest --test-dir build/vision --output-on-failure \
+  -R "utest_utils|utest_intrin|utest_data_syncer|utest_ball_pose_estimator"
+
+# Live ROS 2 integration tests for Priority 1 & 2 upgrades (5/5)
+uv run --no-project --python /usr/bin/python3 scripts/validate_demo_upgrades.py
+
+# Goalkeeper regression suites (T1 v2: 15/15, K1 v2: 15/15, T1 legacy: 9/9)
+uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_scenarios.py --robot-type t1 --engine v2
+uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_scenarios.py --robot-type k1 --engine v2
+uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_scenarios.py --robot-type t1 --engine legacy
+
+# Real PumaSim headless E2E (T1 & K1 with MuJoCo + bridge + ONNX vision SLERP + brain)
+uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_pumasim.py --robot-type t1 --mujoco-loc true --duration 25
+uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_pumasim.py --robot-type k1 --mujoco-loc true --duration 25
 ```
 
 ---

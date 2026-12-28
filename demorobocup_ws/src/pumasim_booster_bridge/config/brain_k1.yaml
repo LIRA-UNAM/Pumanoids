@@ -20,6 +20,21 @@ brain_node:
       enable_auto_visual_kick: false
       enable_shoot: false
       tm_ball_confidence_threshold: 65.0
+      search:
+        vx_limit: 0.55
+        vy_limit: 0.30
+        vtheta_limit: 0.95
+    obstacle_avoidance:
+      self_robot_radius: 0.30
+      upright_robot_radius: 0.40
+      fallen_robot_radius: 0.65
+      robot_avoidance_speed: 0.65
+      robot_avoidance_min_vy: 0.12
+      avoid_during_chase: true
+    rerunLog:
+      visual_hz: 20.0
+      timeseries_hz: 10.0
+      debug_hz: 5.0
     vision:
       image_topic: "/boostercamera/head/rgb"
       depth_image_topic: "/boostercamera/head/depth"

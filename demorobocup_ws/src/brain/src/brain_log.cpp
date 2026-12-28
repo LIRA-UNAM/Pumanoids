@@ -42,12 +42,17 @@ void BrainLog::setTimeNow()
 
 void BrainLog::setTimeSeconds(double seconds)
 {
-    if (brain->config->rerunLogEnableTCP)
+    if (!enabled())
+    {
+        return;
+    }
+
+    if (enable_log_tcp)
     {
         log_tcp.set_time_seconds("time", seconds);
     }
 
-    if (brain->config->rerunLogEnableFile)
+    if (enable_log_file)
     {
         log_file.set_time_seconds("time", seconds);
     }
@@ -56,7 +61,31 @@ void BrainLog::setTimeSeconds(double seconds)
 
 void BrainLog::setTimeFromHeader(const std_msgs::msg::Header &header)
 {
+    if (!enabled())
+    {
+        return;
+    }
     setTimeSeconds(brain->logTimeSecondsFromHeader(header));
+}
+
+bool BrainLog::shouldLog(std::string_view throttle_key, double max_hz)
+{
+    if (!enabled())
+        return false;
+    if (!std::isfinite(max_hz) || max_hz <= 0.0)
+        return true;
+
+    const auto now = std::chrono::steady_clock::now();
+    const std::chrono::duration<double> min_interval(1.0 / max_hz);
+    std::lock_guard<std::mutex> lock(rate_limit_mutex_);
+    auto [it, inserted] = last_log_times_.emplace(std::string(throttle_key), now);
+    if (inserted)
+        return true;
+    if (now - it->second < min_interval)
+        return false;
+
+    it->second = now;
+    return true;
 }
 
 void BrainLog::logStatics()
@@ -178,6 +207,10 @@ void BrainLog::updateLogFilePath() {
 
 void BrainLog::logToScreen(string logPath, string text, u_int32_t color, double padding)
 {
+    if (!shouldLog("screen_visual/" + logPath, brain->config->rerunLogVisualHz))
+    {
+        return;
+    }
     log(
         logPath,
         rerun::Boxes2D::from_mins_and_sizes({{-padding, -padding}}, {{brain->config->camPixX + 2 * padding, brain->config->camPixY + 3 * padding}})
@@ -259,6 +292,11 @@ void BrainLog::setTimeSeconds(double)
 
 void BrainLog::setTimeFromHeader(const std_msgs::msg::Header &)
 {
+}
+
+bool BrainLog::shouldLog(std::string_view, double)
+{
+    return false;
 }
 
 void BrainLog::logToScreen(string, string, u_int32_t, double)
