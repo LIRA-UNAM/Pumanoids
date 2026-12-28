@@ -52,13 +52,9 @@
             </ReactiveSequence>
 
             <ReactiveSequence _while="!wait_for_opponent_kickoff" name="Active play (v2)">
-               <Sequence _while="ball_out">
-                  <SubTree ID="CamFindAndTrackBall" _autoremap="true" />
-                  <GoBackInField />
-                  <SubTree ID="Locate" _autoremap="true" _while="decision!='find'" />
-               </Sequence>
-
-               <ReactiveSequence _while="!ball_out" name="Normal play (v2)">
+               <!-- Keep GoalieDecide and GoalkeeperBlockShot active even when a noisy
+                    detection near the goal line sets ball_out. -->
+               <ReactiveSequence name="Normal play (v2)">
                   <!-- Attack mode: reactive so incoming shots preempt chase/adjust/kick -->
                   <ReactiveSequence _while="goalkeeper_v2_mode == 'attack'">
                      <SubTree ID="CamFindAndTrackBall" _autoremap="true" />

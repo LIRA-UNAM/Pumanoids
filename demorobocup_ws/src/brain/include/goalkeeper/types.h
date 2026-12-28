@@ -114,6 +114,7 @@ struct BlockTargetState {
     double targetTimeSec = std::numeric_limits<double>::infinity();
     rclcpp::Time cachedDeadline{0, 0, RCL_ROS_TIME};
     bool hasCachedTarget = false;
+    double shinOffsetSign = 0.0;
 };
 
 struct RuntimeState {
@@ -141,6 +142,12 @@ struct RuntimeState {
 
     // Prediction state
     PredictionResult lastPrediction{};
+    std::string predictionFilterMode = "imm_ekf";
+    double immManeuverProb = 0.0;
+    double interceptYStd = 0.0;
+    bool aerialBallDetected = false;
+    double estimatedBallZ = 0.11;
+    uint64_t aerialCorrectionCount = 0;
     bool currentThreat = false;
     bool heldThreat = false;
     bool predictionActiveThreat = false;
@@ -170,6 +177,8 @@ struct RuntimeState {
     // Camera tracking/scan continuity
     double lastHeadCmdPitch = 0.35;
     double lastHeadCmdYaw = 0.0;
+    double lastSeenBallNormY = 0.5;
+    double lastSeenHeadPitch = std::numeric_limits<double>::quiet_NaN();
     rclcpp::Time lastHeadCmdTime{0, 0, RCL_ROS_TIME};
     bool hasHeadCmd = false;
     bool trackingCentered = false;

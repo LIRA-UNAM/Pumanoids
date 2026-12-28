@@ -382,6 +382,38 @@ uvx --python /usr/bin/python3 --from rerun-sdk==0.20.3 rerun --serve-web /tmp/pu
    In Rerun, check `field/robot`, `field/ball`, detected field lines, and camera
    image entities on the timeline.
 
+### Timeline alignment and verification
+
+All Rerun entities share the single `"time"` timeline on the node's ROS clock
+(`RCL_ROS_TIME`, which is wall time when `use_sim_time=false` and `/clock` when
+`use_sim_time=true`):
+
+- **Images, depth, field lines, and detections** (`image/img`, `depth/*`,
+  `field/det_lines`, `image/det_lines`, `image/detection_boxes`,
+  `field/detection_points`) use the message header's original ROS/sim capture
+  timestamp (`BrainLog::setTimeFromHeader` / `GameObject::logTimePoint`),
+  preserving the real capture-to-receive latency on the `"time"` axis. If a
+  header stamp is missing or invalid (`sec < 0` or `0.0`), `brain` explicitly
+  falls back to the node's ROS clock so the timeline never stretches back to
+  epoch `0.0`.
+- **State and debug logs** (`field/robot`, `field/ball`, `debug/*`) use
+  `BrainLog::setTimeNow()` (`get_clock()->now()`), matching `timestamp_sec` in
+  `/brain/goalkeeper/status`.
+- **Internal timers, filters, and timeouts** use `Brain::monotonicNow()`
+  (`RCL_STEADY_TIME` when `use_sim_time=false`, `/clock` when `use_sim_time=true`)
+  together with `HeaderTimeSync` (`utils/header_time_sync.h`), so delayed
+  detections keep their true age while local wall-clock jumps are detected
+  independently without misaligning Rerun.
+
+To verify timeline alignment inside a recorded `.rrd` file without opening a
+GUI, inspect the `"time"` column across image and field entities and run the
+clock unit tests:
+
+```bash
+uvx --python /usr/bin/python3 --from rerun-sdk==0.20.3 rerun rrd print -v /tmp/pumanoids-rerun/<recording>.rrd | grep -E 'entity_path: "/(image/img|image/detection_boxes|field/robot|field/ball)"' -A 8
+ctest --test-dir build/brain --output-on-failure -R "test_kick_geometry|test_goalkeeper_policies|test_header_time_sync"
+```
+
 ---
 
 ## Bridge tests and component details

@@ -30,7 +30,7 @@ void sendRateLimitedHeadCommand(Brain *brain,
     auto *gk = brain->goalkeeper.get();
     const auto &cfg = gk->config();
     auto &st = gk->mutableState();
-    const auto now = brain->get_clock()->now();
+    const auto now = brain->monotonicNow();
 
     const double yawLeft = cfg.cameraFrontOnlyEnabled
         ? std::min(cfg.headYawLimitLeft, cfg.cameraTrackingYawLimit)
@@ -53,8 +53,12 @@ void sendRateLimitedHeadCommand(Brain *brain,
         st.hasHeadCmd = true;
     }
 
+    const double rawDtMs = safeAgeMsec(now, st.lastHeadCmdTime);
+    if (std::isfinite(rawDtMs) && rawDtMs < -1.0) {
+        st.lastHeadCmdTime = now;
+    }
     const double dtSec = std::clamp(
-        safeAgeMsec(now, st.lastHeadCmdTime) / 1000.0, 0.0, 0.25);
+        std::max(0.0, rawDtMs) / 1000.0, 0.0, 0.25);
     if (dtSec < cfg.cameraCommandIntervalSec) {
         return;
     }
@@ -95,7 +99,7 @@ void runGoalkeeperSerpentineScan(Brain *brain)
     auto *gk = brain->goalkeeper.get();
     const auto &cfg = gk->config();
     auto &st = gk->mutableState();
-    const auto now = brain->get_clock()->now();
+    const auto now = brain->monotonicNow();
 
     const auto waypoints = goalkeeper::goalkeeperBallScanWaypoints(
         cfg.cameraSearchPitchHigh,
@@ -107,7 +111,7 @@ void runGoalkeeperSerpentineScan(Brain *brain)
     };
 
     const double dtMs = safeAgeMsec(now, st.lastScanTickTime);
-    if (!st.scanActive || !std::isfinite(dtMs) || dtMs > 500.0) {
+    if (!st.scanActive || !std::isfinite(dtMs) || dtMs < 0.0 || dtMs > 500.0) {
         st.scanPhase = goalkeeper::nearestScanPhase(
             eval,
             {brain->data->headPitch, brain->data->headYaw},
@@ -192,9 +196,11 @@ NodeStatus tickCameraTrackBall(Brain *brain)
     auto *gk = brain->goalkeeper.get();
     const auto &cfg = gk->config();
     auto &st = gk->mutableState();
+    const auto now = brain->monotonicNow();
 
-    const bool directBall = brain->data->ballDetected;
-    const bool localKnown = brain->tree->getEntry<bool>("ball_location_known");
+    const bool localFresh = gk->isLocalBallFresh(now);
+    const bool directBall = brain->data->ballDetected && localFresh;
+    const bool localKnown = brain->tree->getEntry<bool>("ball_location_known") && localFresh;
     const bool tmReliable = brain->tree->getEntry<bool>("tm_ball_pos_reliable");
 
     if (directBall) {
@@ -207,6 +213,8 @@ NodeStatus tickCameraTrackBall(Brain *brain)
         const double ballY = 0.5 * (brain->data->ball.boundingBox.ymin + brain->data->ball.boundingBox.ymax);
         const double deltaX = ballX - xCenter;
         const double deltaY = ballY - yCenter;
+        st.lastSeenBallNormY = ballY / std::max(1.0, brain->config->camPixY);
+        st.lastSeenHeadPitch = brain->data->headPitch;
 
         const double exitTolX = brain->config->camPixX * cfg.cameraTrackToleranceRatio;
         const double exitTolY = brain->config->camPixY * cfg.cameraTrackToleranceRatio;
@@ -225,7 +233,11 @@ NodeStatus tickCameraTrackBall(Brain *brain)
 
         const double deltaYaw = (deltaX / std::max(1.0, brain->config->camPixX)) * brain->config->camAngleX;
         const double deltaPitch = (deltaY / std::max(1.0, brain->config->camPixY)) * brain->config->camAngleY;
-        const double targetPitch = brain->data->headPitch + deltaPitch;
+        // Proactive upward pitch lead ONLY when the ball is genuinely confirmed airborne
+        // (never on distant flat ground balls near the upper edge of the image).
+        const bool confirmedAerial = st.aerialBallDetected && st.estimatedBallZ > 0.34;
+        const double aerialPitchLead = confirmedAerial ? -0.10 : 0.0;
+        const double targetPitch = brain->data->headPitch + deltaPitch + aerialPitchLead;
         const double targetYaw = brain->data->headYaw - deltaYaw;
         sendRateLimitedHeadCommand(
             brain, targetPitch, targetYaw, cfg.cameraMaxPitchRate, cfg.cameraMaxYawRate, true);
@@ -235,14 +247,37 @@ NodeStatus tickCameraTrackBall(Brain *brain)
     st.trackingCentered = false;
 
     // Mode 2: Local memory target (if frontal when front_only_enabled)
+    const double camZ = std::max(0.35, brain->config->robotHeight);
     if (localKnown) {
         const auto &b = brain->data->ball;
         if (!cfg.cameraFrontOnlyEnabled ||
             isObjectInFrontSector(b.posToRobot, b.yawToRobot, cfg.cameraTrackingYawLimit)) {
             st.scanActive = false;
             st.cameraMode = "track_local_memory";
+            const double localAgeMs = gk->localBallAgeMsec(brain->monotonicNow());
+            const bool recentAerial =
+                std::isfinite(st.estimatedBallZ) && st.estimatedBallZ > 0.34 &&
+                std::isfinite(localAgeMs) && localAgeMs <= 450.0;
+            const bool leftTopOfFrame =
+                std::isfinite(st.lastSeenBallNormY) && st.lastSeenBallNormY < 0.38 &&
+                std::isfinite(localAgeMs) && localAgeMs <= 450.0;
+            const double estZ = recentAerial ? st.estimatedBallZ : 0.11;
+            const double worldPitch = std::atan2(camZ - estZ, std::max(0.15, b.range));
+            double memPitch = worldPitch;
+            if (recentAerial || leftTopOfFrame) {
+                const double basePitch = std::isfinite(st.lastSeenHeadPitch)
+                    ? std::min(st.lastSeenHeadPitch, worldPitch)
+                    : worldPitch;
+                memPitch = std::max(cfg.cameraPitchLimitUp, basePitch - 0.18);
+            } else if (std::isfinite(localAgeMs) && localAgeMs <= 350.0 &&
+                       std::isfinite(st.lastSeenHeadPitch)) {
+                const double upwardBias = (b.range > 2.0) ? -0.10 : 0.0;
+                memPitch = std::max(
+                    cfg.cameraPitchLimitUp,
+                    std::min(st.lastSeenHeadPitch, worldPitch) + upwardBias);
+            }
             sendRateLimitedHeadCommand(
-                brain, b.pitchToRobot, b.yawToRobot, cfg.cameraMaxPitchRate, cfg.cameraMaxYawRate, true);
+                brain, memPitch, b.yawToRobot, cfg.cameraMaxPitchRate, cfg.cameraMaxYawRate, true);
             return NodeStatus::SUCCESS;
         }
     }
@@ -267,7 +302,8 @@ NodeStatus tickCameraTrackBall(Brain *brain)
 
 NodeStatus tickCameraFindBall(Brain *brain)
 {
-    if (brain->data->ballDetected) {
+    auto *gk = brain->goalkeeper.get();
+    if (brain->data->ballDetected && gk->isLocalBallFresh(brain->monotonicNow())) {
         return NodeStatus::SUCCESS;
     }
     runGoalkeeperSerpentineScan(brain);
@@ -302,20 +338,21 @@ NodeStatus GoalieDecide::tick()
     auto *gk = brain->goalkeeper.get();
     const auto &cfg = gk->config();
     auto &st = gk->mutableState();
-    const auto now = brain->get_clock()->now();
+    const auto now = brain->monotonicNow();
 
-    const bool directBall = brain->data->ballDetected;
-    const bool localKnown = brain->tree->getEntry<bool>("ball_location_known");
+    const bool localFresh = gk->isLocalBallFresh(now);
+    const bool directBall = brain->data->ballDetected && localFresh;
+    const bool localKnown = brain->tree->getEntry<bool>("ball_location_known") && localFresh;
     const bool tmReliable = brain->tree->getEntry<bool>("tm_ball_pos_reliable");
     const double localAgeMs = gk->localBallAgeMsec(now);
 
-    const bool recentDirectObs =
-        directBall || (std::isfinite(localAgeMs) && localAgeMs <= cfg.perceptionLocalBallMaxAgeMsec);
+    const bool recentDirectObs = directBall || localFresh;
 
     const double rawAgeMs = safeAgeMsec(now, st.rawBall.timePoint);
     const bool recentBehindBall =
         st.rawBall.behind &&
         std::isfinite(rawAgeMs) &&
+        rawAgeMs >= -50.0 &&
         rawAgeMs <= cfg.perceptionBehindBallHoldMsec &&
         st.rawBall.range <= cfg.perceptionBehindBallRecoveryRange;
 
@@ -323,6 +360,7 @@ NodeStatus GoalieDecide::tick()
         !directBall &&
         !recentBehindBall &&
         std::isfinite(localAgeMs) &&
+        localAgeMs >= -50.0 &&
         localAgeMs <= cfg.perceptionCloseBallHoldMsec &&
         std::isfinite(brain->data->ball.range) &&
         brain->data->ball.range <= cfg.perceptionCloseBallRange;
@@ -335,7 +373,10 @@ NodeStatus GoalieDecide::tick()
     brain->data->kickDir = clearanceDir;
 
     const double alignmentErr = toPInPI(clearanceDir - brain->data->robotBallAngleToField);
-    const bool alignedForKick = std::abs(alignmentErr) < cfg.kickAlignmentTolerance;
+    const double bodyHeadingErr = toPInPI(clearanceDir - brain->data->robotPoseToField.theta);
+    const bool alignedForKick =
+        std::abs(alignmentErr) < cfg.kickAlignmentTolerance &&
+        std::abs(bodyHeadingErr) < cfg.kickAlignmentTolerance;
 
     goalkeeper::ClaimBallInput claimIn{};
     claimIn.field = fd;
@@ -347,7 +388,10 @@ NodeStatus GoalieDecide::tick()
     claimIn.maxCost = cfg.claimMaxCost;
     claimIn.extraDepth = cfg.claimExtraDepth;
     claimIn.lateralMargin = cfg.claimLateralMargin;
-    const bool mayClaim = goalkeeper::canGoalkeeperClaimBall(claimIn);
+    const bool ballAirborneNow =
+        st.aerialBallDetected ||
+        (std::isfinite(st.estimatedBallZ) && st.estimatedBallZ > 0.30);
+    const bool mayClaim = goalkeeper::canGoalkeeperClaimBall(claimIn) && !ballAirborneNow;
 
     const bool closeBall =
         directBall &&
@@ -356,6 +400,20 @@ NodeStatus GoalieDecide::tick()
 
     std::string prevDecision;
     getInput("decision_in", prevDecision);
+
+    const bool approachingBallPending =
+        cfg.predictionEnabled &&
+        directBall &&
+        !st.predictionActiveThreat &&
+        !closeBall &&
+        (
+            // Freshly spotted ball outside close-control range: wait ~2-3 frames before rushing out.
+            (st.recentObservations.size() < static_cast<std::size_t>(cfg.predictionMinSamples) &&
+             brain->data->ball.range > cfg.perceptionCloseBallRange) ||
+            // Ball already estimated moving toward own goal (let block_shot take over instead of chase).
+            (st.lastPrediction.fitComputed &&
+             st.lastPrediction.velocityX <= -std::abs(cfg.predictionMinTowardGoalSpeed))
+        );
 
     goalkeeper::DecisionContext dctx{};
     dctx.incomingShot = cfg.predictionEnabled && st.predictionActiveThreat;
@@ -370,6 +428,7 @@ NodeStatus GoalieDecide::tick()
     dctx.postBlockClearance = st.postBlockClearance && directBall &&
                               std::isfinite(brain->data->ball.range) &&
                               brain->data->ball.range <= cfg.claimMaxBallRange;
+    dctx.approachingBallPending = approachingBallPending;
     dctx.requireTeamLead = cfg.claimRequireTeamLead;
     dctx.teamLead = brain->data->tmImLead;
     dctx.autonomousNoComm = st.autonomousNoComm;
@@ -420,7 +479,7 @@ NodeStatus GoalkeeperBlockShot::tick()
     auto *gk = brain->goalkeeper.get();
     const auto &cfg = gk->config();
     auto &st = gk->mutableState();
-    const auto now = brain->get_clock()->now();
+    const auto now = brain->monotonicNow();
 
     if (!cfg.predictionEnabled || !st.predictionActiveThreat) {
         gk->clearBlockTargetCache();
@@ -465,8 +524,17 @@ NodeStatus GoalkeeperBlockShot::tick()
         bt.targetSource = "defensive_fallback";
     } else {
         // Fresh threat: compute optional adaptive forward/diagonal interception.
+        // Never charge forward under a confirmed airborne ball (would let a parabolic lob
+        // fly over the keeper's head); hold the blocking line laterally so the ball drops
+        // into torso height.
+        const bool airborneNow =
+            st.aerialBallDetected ||
+            (std::isfinite(st.estimatedBallZ) && st.estimatedBallZ > 0.34);
+        const bool rayConverged =
+            (!std::isfinite(st.interceptYStd) || st.interceptYStd <= 0.45) &&
+            st.immManeuverProb <= 0.35;
         goalkeeper::ForwardInterceptInput fi{};
-        fi.enabled = cfg.interceptEnabled;
+        fi.enabled = cfg.interceptEnabled && !airborneNow && rayConverged;
         fi.robotPose = brain->data->robotPoseToField;
         fi.ballField = brain->data->ball.posToField;
         fi.lineIntercept = st.interceptPoint;
@@ -499,10 +567,73 @@ NodeStatus GoalkeeperBlockShot::tick()
             static_cast<int64_t>(std::max(0.0, targetTimeSec) * 1e9));
     }
 
-    const Pose2D targetRobot = brain->data->field2robot({targetField.x, targetField.y, 0.0});
+    const bool airborneNow =
+        st.aerialBallDetected ||
+        (std::isfinite(st.estimatedBallZ) && st.estimatedBallZ > 0.34);
+    const bool isTallKeeper = (brain->config->robotHeight > 0.90);
+
+    // K1 (shorter 0.80 m keeper defending forward at x=-6.15 m) airborne step-back:
+    // High parabolic lobs (~1.35 m apex) can skim 3-5 cm over K1's head at x=-6.05 m.
+    // Stepping back along the ball ray toward ownGoalX + 0.48 m (-6.52 m) brings the
+    // descending ball squarely into chest height (~0.45-0.55 m).
+    Point2D stanceTargetField = targetField;
+    bool k1AirborneStepBack = false;
+    if (!isTallKeeper && airborneNow && !forwardActive) {
+        const double aerialBackX = -fd.length / 2.0 + 0.48;
+        if (stanceTargetField.x > aerialBackX && st.lastPrediction.velocityX < -0.5) {
+            const double dxBack = aerialBackX - targetField.x;
+            const double dtBack = dxBack / st.lastPrediction.velocityX;
+            stanceTargetField.x = aerialBackX;
+            stanceTargetField.y = std::clamp(
+                targetField.y + st.lastPrediction.velocityY * dtBack,
+                -lateralLimit,
+                lateralLimit);
+            k1AirborneStepBack = true;
+        }
+    }
+
+    // Anti-nutmeg planted-shin stance alignment for ground shots (>= 3.0 m/s):
+    // Both T1 (~25 cm hip spacing) and K1 (~18 cm hip spacing) have a central gap between
+    // left and right shins; centering the pelvis on a ground shot aligns the ankle gap with
+    // the ball (5-hole nutmeg). Latching shinOffsetSign once per threat toward the robot's
+    // starting side places the nearest planted shin dead-center on the ball ray, eliminates
+    // mid-flight sign flips, and saves 9-12.5 cm of lateral travel. Aerial shots stay centered.
+    const bool groundShotAlign =
+        !airborneNow &&
+        (!std::isfinite(st.estimatedBallZ) || st.estimatedBallZ <= 0.25) &&
+        st.lastPrediction.speed >= 3.0 &&
+        st.immManeuverProb < 0.85;
+    const double rawLateralDemandM = std::abs(targetField.y - brain->data->robotPoseToField.y);
+    const bool fastGroundRocket =
+        groundShotAlign &&
+        (st.lastPrediction.speed >= 7.5 ||
+         (st.lastPrediction.speed >= 5.2 && rawLateralDemandM <= 0.38));
+    if (groundShotAlign) {
+        double activeSign = bt.shinOffsetSign;
+        if (activeSign == 0.0) {
+            const double robotToTargetY = brain->data->robotPoseToField.y - targetField.y;
+            if (std::abs(robotToTargetY) >= 0.02) {
+                activeSign = (robotToTargetY > 0.0) ? 1.0 : -1.0;
+            } else {
+                activeSign = (targetField.y >= 0.0) ? -1.0 : 1.0;
+            }
+            // Only permanently latch shinOffsetSign once the intercept ray has converged
+            // (std <= 0.45 m) so a noisy first frame never locks the wrong side of the ball.
+            if (!std::isfinite(st.interceptYStd) || st.interceptYStd <= 0.45) {
+                bt.shinOffsetSign = activeSign;
+            }
+        }
+        const double legHalfWidth = isTallKeeper ? 0.145 : 0.090;
+        stanceTargetField.y = std::clamp(
+            targetField.y + activeSign * legHalfWidth,
+            -lateralLimit,
+            lateralLimit);
+    }
+
+    const Pose2D targetRobot = brain->data->field2robot({stanceTargetField.x, stanceTargetField.y, 0.0});
     const double vxCap = forwardActive
         ? (frontIntercept ? cfg.interceptFrontVxLimit : cfg.interceptDiagonalVxLimit)
-        : cfg.blockVxLimit;
+        : (k1AirborneStepBack ? std::max(cfg.blockVxLimit, 0.60) : cfg.blockVxLimit);
 
     goalkeeper::BlockShotControlInput bci{};
     bci.targetInRobot = targetRobot;
@@ -519,9 +650,27 @@ NodeStatus GoalkeeperBlockShot::tick()
     bci.vthetaLimit = std::min(cfg.blockVthetaLimit, cfg.robotVthetaLimit);
     bci.urgentTimeSec = cfg.blockUrgentTimeSec;
     bci.urgentLateralError = cfg.blockUrgentLateralError;
-    bci.urgentVxLimit = cfg.blockUrgentVxLimit;
+    bci.urgentVxLimit = k1AirborneStepBack ? 0.55 : cfg.blockUrgentVxLimit;
     bci.urgentVyLimit = cfg.blockUrgentVyLimit;
     bci.urgentVthetaLimit = cfg.blockUrgentVthetaLimit;
+    bci.measuredVy = st.measuredOdomVel.vy;
+    if (isTallKeeper) {
+        if (fastGroundRocket) {
+            // Precision shin alignment on T1 fast/near-center ground shots: moderate short
+            // lateral steps (< 22 cm) to 46% (~0.575 m/s at vy=1.25) with 0.42 s stopping-distance
+            // brake so the planted shin (14.5 cm offset) lands squarely on the ball ray without
+            // coasting across into the 5-hole.
+            bci.shortStepVyScale = 0.46;
+            bci.lateralBrakingTimeSec = 0.42;
+        } else {
+            // T1 wide ground/bounce/aerial shots keep 100% continuous lateral thrust.
+            bci.shortStepVyScale = 1.0;
+            bci.lateralBrakingTimeSec = 0.0;
+        }
+    } else {
+        bci.shortStepVyScale = k1AirborneStepBack ? 0.68 : 1.0;
+        bci.lateralBrakingTimeSec = 0.25;
+    }
 
     const goalkeeper::BlockShotControlOutput bco = goalkeeper::computeBlockShotVelocity(bci);
 

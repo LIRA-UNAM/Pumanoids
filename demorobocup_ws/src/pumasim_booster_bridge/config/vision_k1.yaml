@@ -42,6 +42,8 @@ use_depth: false
 ball_pose_estimator:
   use_depth: false
   ball_size: 5
+  # Match PumaSim MuJoCo ball geometry (radius=0.11 m -> diameter=0.22 m).
+  ball_diameter_m: 0.22
   x_compensation: 0.0
   y_compensation: 0.0
   down_sample_leaf_size: 0.01

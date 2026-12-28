@@ -14,6 +14,7 @@ import yaml
 from pumasim_booster_bridge.launch_utils import (
     flatten_ros_parameters,
     load_node_parameters_from_yaml,
+    simulation_velocity_limits,
 )
 
 _RUN_E2E = os.environ.get("PUMASIM_TEST_ROS2") == "1"
@@ -215,8 +216,15 @@ def test_launch_utils_flatten_and_precedence() -> None:
     assert merged_t1["game.field_type"] == "adult_size"
     assert merged_t1["game.number_of_players"] == 1
     assert merged_t1["game_control_ip"] == "127.0.0.1"
-    assert merged_t1["robot.robot_height"] == pytest.approx(0.665)
-    assert merged_k1["robot.robot_height"] == pytest.approx(0.5125)
+    assert merged_t1["robot.robot_height"] == pytest.approx(1.05)
+    assert merged_k1["robot.robot_height"] == pytest.approx(0.80)
+    for model, vx_min, vx_max in (("t1", -0.85, 1.45), ("k1", -0.80, 0.95)):
+        limits = simulation_velocity_limits(_PKG_ROOT / "config" / f"brain_{model}.yaml")
+        assert limits == {
+            "vx_min": vx_min, "vx_max": vx_max,
+            "vy_min": -1.25, "vy_max": 1.25,
+            "wz_min": -1.2, "wz_max": 1.2,
+        }
     assert merged_t1["vision.cam_pixel_width"] == pytest.approx(640.0)
     assert merged_t1["strategy.soft_kickoff"] is True
     assert merged_t1["game.team_id"] == 70
@@ -382,7 +390,7 @@ def test_brain_parameter_name_mismatch_regression_and_dual_instance_param_get(
                 {
                     "game.field_type": "String value is: adult_size",
                     "robot.odom_factor": "Double value is: 1.0",
-                    "robot.robot_height": "Double value is: 0.665",
+                    "robot.robot_height": "Double value is: 1.05",
                     "vision.cam_pixel_width": "Double value is: 640.0",
                     "vision.cam_pixel_height": "Double value is: 480.0",
                     "game.team_id": "Integer value is: 70",
@@ -397,7 +405,7 @@ def test_brain_parameter_name_mismatch_regression_and_dual_instance_param_get(
                 {
                     "game.field_type": "String value is: adult_size",
                     "robot.odom_factor": "Double value is: 1.0",
-                    "robot.robot_height": "Double value is: 0.5125",
+                    "robot.robot_height": "Double value is: 0.8",
                     "vision.cam_pixel_width": "Double value is: 640.0",
                     "vision.cam_pixel_height": "Double value is: 480.0",
                     "game.team_id": "Integer value is: 71",

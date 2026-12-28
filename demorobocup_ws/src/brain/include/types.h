@@ -83,7 +83,8 @@ struct GameObject
     Point posToField;                                 // 物体在物体场坐标系的的位置, 位置为 2D, 忽略 z 值. x 向前, y 向左.
     double range = 0.0;                               // 物体距离机器人中心在物体场平面上的投影点的直线距离
     double pitchToRobot = 0.0, yawToRobot = 0.0;      // 物体相对于机器人正前方的 pitch 和 yaw, 单位 rad, 向下和向左为正
-    rclcpp::Time timePoint;                           // 物体被检测到的时间
+    rclcpp::Time timePoint;                           // 内部单调时钟时间戳 (用于过滤/记忆/预测)
+    rclcpp::Time logTimePoint{0, 0, RCL_ROS_TIME};    // 原始 ROS/sim 采集时间戳 (用于 Rerun 时间轴对齐)
 
     // --- 通过各类不同对象的特殊处理获得, 只有部分对象有这些值 ---
     int id = -1;    // 识别出来的 id，-1 表示尚未识别

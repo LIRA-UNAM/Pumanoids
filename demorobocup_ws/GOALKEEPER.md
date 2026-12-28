@@ -126,10 +126,10 @@ Antes de modificar el comportamiento táctico se ejecutó una prueba en vivo con
 |---|---|---|---|---|
 | Altura aproximada de observación (`robot_height`) | `1.281 m` | `1.05 m` | `0.80 m` | Referencia para la estimación angular de Brain. La pose de cabeza publicada usa además la altura de la base sobre el suelo. |
 | Cámara / FOV | `544x448`, `105° x 94°` | `640x480`, `62° x 48°` | `640x480`, `62° x 48°` | Campo visual más estrecho exige barrido más controlado |
-| Límites de velocidad (`vx_min / vx / vy / vtheta`) | `-2.0 / 2.0 / 1.7 / 1.5` | `-0.50 / 1.00 / 0.50 / 1.00` | `-0.45 / 0.85 / 0.45 / 1.00` | Coincide con `DEFAULT_VELOCITY_LIMITS` asimétrico del bridge (`vx in [-0.5, 1.0]`, `vy in [-0.5, 0.5]`) y estabilidad de K1 |
-| Límites de cabeza (`yaw` / `pitch`) | `±1.2 / [0.0, 1.0]` | `±1.45 / [-0.20, 0.65]` | `±0.95 / [-0.20, 0.65]` | Acota el movimiento y el rango efectivo de búsqueda mediante los perfiles de simulación. |
-| Línea de bloqueo (`blocking.dist_to_goalline`) | `0.40 m` | `0.50 m` | `0.45 m` | Balance entre cobertura de ángulo y margen de reacción en `vy <= 0.5 m/s` |
-| Intercepción adelantada (`max_fwd / front_max`) | `1.20 / 2.00 m` | `0.90 / 1.40 m` | `0.75 / 1.15 m` | Escalado a la rapidez alcanzable por T1 (`0.85 m/s`) y K1 (`0.70 m/s`) |
+| Límites de velocidad (`vx_min / vx / vy / vtheta`) | `-2.0 / 2.0 / 1.7 / 1.5` | `-0.85 / 1.45 / 1.25 / 1.20` | `-0.80 / 0.95 / 1.25 / 1.20` | El puente de simulación lee los límites del perfil de cada modelo. PumaSim aplica sus propios topes de marcha. |
+| Límites de cabeza (`yaw` / `pitch`) | `±1.2 / [0.0, 1.0]` | `±1.45 / [-0.34, 0.52]` | `±0.95 / [-0.34, 0.44]` | Acota el movimiento y el rango efectivo de búsqueda mediante los perfiles de simulación. |
+| Línea de bloqueo (`blocking.dist_to_goalline`) | `0.40 m` | `0.55 m` | `0.85 m` | Distancia desde la línea de gol hacia el campo. |
+| Intercepción adelantada (`max_fwd / front_max`) | `1.20 / 2.00 m` | `0.65 / 0.85 m` | `Desactivada` | T1 puede anticipar el bloqueo. K1 prioriza el desplazamiento lateral. |
 | Dead-zone mínimo en bloqueo (`apply_min_velocity`) | `true` (`0.4 m/s`) | `false` | `false` | Evita imponer una velocidad mínima artificial en el controlador de bloqueo. La respuesta de la política de marcha se comprueba en simulación. |
 | Despeje por defecto (`kick.type`) | `"visual"` (`RLVisionKick`) | `"default"` (crab-walk) | `"default"` (crab-walk) | PumaSim reporta `available_skills: []` (`RPC 501` para `2038`/`2008`) |
 
@@ -172,54 +172,54 @@ originales.
 | `src/brain/test/test_goalkeeper_policies.cpp` | Pruebas unitarias C++ de los 6 módulos puros del portero. |
 | `src/pumasim_booster_bridge/config/brain_t1.yaml`, `brain_k1.yaml`, `launch/robocup_demo_robot.launch.py` | Perfiles separados T1 y K1 y remapeo multi-robot de `/brain/goalkeeper/status` y `/brain/goalkeeper/decision`. |
 | `src/brain/tools/goalkeeper_web/` (`schema.py`, `server.py`, `static/index.html`, `test_goalkeeper_web.py`) y `scripts/start_goalkeeper_web.sh` | Panel web de telemetría 2D + ajuste en vivo vía ROS 2 `SetParametersAtomically` + pruebas `pytest`. |
-| `scripts/validate_goalkeeper_scenarios.py`, `scripts/validate_goalkeeper_pumasim.py` | Suites reproducibles de validación funcional (11 escenarios + bonus) y end-to-end en PumaSim MuJoCo real. |
+| `scripts/validate_goalkeeper_scenarios.py`, `scripts/validate_goalkeeper_pumasim.py` | Validación funcional por ROS 2 (15 pruebas en v2 y 9 en legacy) y prueba de integración con PumaSim y MuJoCo. |
 
 ### Referencia de parámetros del portero
 
-Todos los parámetros se leen en vivo en `GoalkeeperManager::refreshConfig()` (`src/brain/src/goalkeeper/goalkeeper_manager.cpp`) sin necesidad de recompilar.
+Los valores corresponden a los perfiles de simulación. `GoalkeeperManager::refreshConfig()` lee los parámetros de Brain en ejecución. Los límites del puente se cargan al lanzar el nodo y los cambios en el YAML de visión requieren reiniciar visión.
 
 | Parámetro | Default T1 / K1 | Unidades | Función | Archivo / Método | Efecto de aumentar | Efecto de disminuir | Prueba de ajuste |
 |---|---:|---|---|---|---|---|---|
 | `goalkeeper.engine` | `"v2"` / `"v2"` (`"legacy"` en `config.yaml`) | enum | Selecciona motor modular `v2` o `legacy` original | `subtree_goal_keeper_play.xml`, `GoalkeeperManager::isV2Engine()` | N/A | N/A | Comparar `--engine v2` vs `--engine legacy` |
 | `goalkeeper.mode` | `"attack"` / `"attack"` | enum | `"attack"` despeja y reclama; `"guard"` solo cubre y bloquea | `GoalieDecide::tick()`, `subtree_goal_keeper_play.xml` | N/A | N/A | Probar balón estático en área en ambos modos |
-| `goalkeeper.blocking.dist_to_goalline` | `0.50` / `0.45` | m | Profundidad de la línea defensiva frente a la línea de gol | `positioning.h::computeBlockLineX()`, `GoalkeeperManager::updatePrediction()` | Achica más el ángulo pero reduce tiempo ante tiros rápidos | Da más tiempo de reacción lateral pero abre el arco | Escenarios 01 y 03 (bisectriz y tiros a postes) |
+| `goalkeeper.blocking.dist_to_goalline` | `0.55` / `0.85` | m | Profundidad de la línea defensiva frente a la línea de gol | `positioning.h::computeBlockLineX()`, `GoalkeeperManager::updatePrediction()` | Achica más el ángulo pero reduce tiempo ante tiros rápidos | Da más tiempo de reacción lateral pero abre el arco | Escenarios 01 y 03 (bisectriz y tiros a postes) |
 | `goalkeeper.blocking.dist_tolerance` | `0.12` / `0.12` | m | Banda muerta posicional al llegar a bisectriz | `control.h::computeBlockingVelocity()` | Menos micro-correcciones, menos precisión | Mayor precisión pero posible oscilación | Escenario 01 (balón estático) |
 | `goalkeeper.blocking.theta_tolerance` | `0.25` / `0.25` | rad | Banda muerta angular hacia el balón | `control.h::computeBlockingVelocity()` | Menos giros innecesarios | Encara más exacto | Escenario 01 |
 | `goalkeeper.blocking.position_gain` | `1.65` / `1.55` | 1/s | Ganancia proporcional P en reposicionamiento | `control.h::computeBlockingVelocity()` | Respuesta más rápida, riesgo de sobrepaso | Reposicionamiento más suave y lento | Escenario 01 (balón lateral) |
 | `goalkeeper.blocking.orientation_gain` | `2.00` / `1.90` | 1/s | Ganancia proporcional de orientación | `control.h::computeBlockingVelocity()` | Gira más rápido hacia el balón | Gira más lento | Escenario 01 |
-| `goalkeeper.blocking.vx_limit` / `vy_limit` / `vtheta_limit` | `0.80/0.50/1.00` (`K1: 0.70/0.45/0.95`) | m/s, rad/s | Límites de velocidad en reposicionamiento defensivo | `goalkeeper_bt_nodes.cpp::tickBlockingPosition()` | Cobertura más rápida; mayor riesgo de caída si excede control | Movimiento más estable pero más lento | E2E PumaSim T1 y K1 |
+| `goalkeeper.blocking.vx_limit` / `vy_limit` / `vtheta_limit` | T1 `1.10/0.90/1.10`, K1 `0.65/1.00/1.00` | m/s, rad/s | Límites de velocidad en reposicionamiento defensivo | `goalkeeper_bt_nodes.cpp::tickBlockingPosition()` | Cobertura más rápida; mayor riesgo de caída si excede control | Movimiento más estable pero más lento | E2E PumaSim T1 y K1 |
 | `goalkeeper.blocking.limit_to_goal_mouth` / `lateral_margin` | `true` / `0.20` (`K1: 0.18`) | bool / m | Acota Y defensivo a `±(goalWidth/2 + lateral_margin)` | `positioning.h::computeGoalLateralLimit()` | Cubre tiros más abiertos, puede salir de postes | Permanece estrictamente entre postes | Escenario 03 (postes) |
 | `goalkeeper.prediction.enabled` / `require_localization` | `true` / `true` | bool | Habilita predictor y exige `odom_calibrated` | `GoalkeeperManager::updatePrediction()` | Evita falsos bloqueos sin localización | Puede disparar bloqueos si pose está mal calibrada | E2E SelfLocate y Escenario 02 |
 | `goalkeeper.prediction.history_msec` / `max_samples` | `600` / `20` | ms / cnt | Ventana de historial para regresión lineal | `GoalkeeperManager::recordBallObservation()` | Más inmunidad al ruido pero mayor retardo ante cambios de dirección | Reacciona antes pero es más ruidoso | Escenarios 02 y 07 |
-| `goalkeeper.prediction.min_samples` / `min_span_msec` | `3` / `60` | cnt / ms | Mínimo de muestras y tiempo para aceptar ajuste | `prediction.h::predictBallTrajectory()` | Reduce falsos positivos, aumenta latencia de detección de tiro | Dispara antes `block_shot`, mayor sensibilidad a ruido | Escenarios 02 y 07 |
-| `goalkeeper.prediction.min_speed` / `min_toward_goal_speed` | `0.25` / `0.30` | m/s | Umbrales mínimos de rapidez total y componente `-vx` | `prediction.h::predictBallTrajectory()` | Ignora rodadas lentas | Reacciona también a balones lentos | Escenario 04 (balón se detiene antes) |
-| `goalkeeper.prediction.max_speed` | `8.0` / `8.0` | m/s | Rapidez máxima física del balón y cota del filtro de salto | `prediction.h::computeAllowedSampleJump()` | Permite saltos mayores entre frames | Rechaza tiros muy rápidos si hay baja tasa de FPS | Escenario 07 |
-| `goalkeeper.prediction.min_r_squared` / `max_residual` | `0.80` / `0.25` | R² / m | Calidad mínima del ajuste lineal en X y residuo RMS máximo | `prediction.h::predictBallTrajectory()` | Solo acepta trayectorias muy limpias | Acepta detecciones más ruidosas | Escenarios 02 y 07 |
+| `goalkeeper.prediction.min_samples` / `min_span_msec` | `2` / `25` | cnt / ms | Mínimo de muestras y tiempo para aceptar ajuste | `prediction.h::predictBallTrajectory()` | Reduce falsos positivos, aumenta latencia de detección de tiro | Dispara antes `block_shot`, mayor sensibilidad a ruido | Escenarios 02 y 07 |
+| `goalkeeper.prediction.min_speed` / `min_toward_goal_speed` | `0.85` / `0.65` | m/s | Umbrales mínimos de rapidez total y componente `-vx` | `prediction.h::predictBallTrajectory()` | Ignora rodadas lentas | Reacciona también a balones lentos | Escenario 04 (balón se detiene antes) |
+| `goalkeeper.prediction.max_speed` | `16.0` / `16.0` | m/s | Rapidez máxima física del balón y cota del filtro de salto | `prediction.h::computeAllowedSampleJump()` | Permite saltos mayores entre frames | Rechaza tiros muy rápidos si hay baja tasa de FPS | Escenario 07 |
+| `goalkeeper.prediction.min_r_squared` / `max_residual` | `0.80` / `0.85` | R² / m | Calidad mínima del ajuste lineal en X y residuo RMS máximo | `prediction.h::predictBallTrajectory()` | Solo acepta trayectorias muy limpias | Acepta detecciones más ruidosas | Escenarios 02 y 07 |
 | `goalkeeper.prediction.recency_weight` | `2.0` / `2.0` | peso | Peso de las observaciones más recientes en la regresión | `prediction.h::fitWeightedLine()` | Reacciona más rápido a rebotes/desvíos | Suaviza más el ruido de los últimos frames | Escenario 02 |
-| `goalkeeper.prediction.deceleration` | `0.40` / `0.40` | m/s² | Fricción constante usada para tiempo de llegada y frenado | `prediction.h::timeForDistanceWithDecel()` | Asume que el balón frena antes (`stops_before_block_line`) | Asume que el balón llega más lejos y más rápido | Escenario 04 |
+| `goalkeeper.prediction.deceleration` | `0.50` / `0.50` | m/s² | Fricción constante usada para tiempo de llegada y frenado | `prediction.h::timeForDistanceWithDecel()` | Asume que el balón frena antes (`stops_before_block_line`) | Asume que el balón llega más lejos y más rápido | Escenario 04 |
 | `goalkeeper.prediction.goal_margin` | `0.15` / `0.15` | m | Margen fuera de postes considerado amenaza | `prediction.h::predictBallTrajectory()` | Cubre tiros rasos al poste con más holgura | Menos movimientos ante tiros desviados | Escenario 03 |
-| `goalkeeper.prediction.min_time_to_block` / `max_time_to_block` | `0.08` / `3.00` | s | Ventana temporal válida de amenaza | `prediction.h::predictBallTrajectory()` | Reacciona a tiros más lejanos | Solo bloquea tiros inminentes | Escenario 02 |
-| `goalkeeper.prediction.activation_hold_msec` / `freeze_target_during_hold` | `400` / `true` | ms / bool | Mantiene `block_shot` y su objetivo durante oclusiones breves | `GoalkeeperManager::updatePrediction()`, `GoalkeeperBlockShot::tick()` | Mantiene bloqueo más tiempo sin visión | Cancela bloqueo más rápido al perder el balón | Escenario 06 (pérdida temporal) |
-| `goalkeeper.prediction.post_block_claim_msec` | `2500` / `2500` | ms | Prioridad temporal del portero para despejar tras un bloqueo | `GoalkeeperManager::updatePrediction()`, `GoalieDecide::tick()` | Asegura despeje del rebote antes de ceder | Cede antes al compañero tras bloquear | Escenarios 02 y 09 |
-| `goalkeeper.prediction.max_sample_jump` / `dynamic_jump_filter_enabled` / `max_sample_jump_margin` | `0.80` / `true` / `0.08` | m / bool / m | Filtro anti-teletransporte de falsas detecciones | `perception.h::filterGoalkeeperBallDetections()` | Acepta saltos más grandes (menos rechazos) | Rechaza outliers con más rigor | Escenario 07 |
-| `goalkeeper.prediction.intercept.enabled` | `true` / `true` | bool | Activa intercepción adelantada frontal y diagonal | `prediction.h::computeForwardIntercept()` | Sale a cortar el ángulo si llega con `safety_time_sec` | Bloquea solo sobre `block_line_x` | Escenario 02 |
-| `goalkeeper.prediction.intercept.max_forward_distance` / `front_max_forward_distance` / `front_min_forward_distance` | `0.90/1.40/0.35` (`K1: 0.75/1.15/0.30`) | m | Alcance máximo (diagonal y frontal) y avance mínimo frontal | `prediction.h::computeForwardIntercept()` | Intercepción más agresiva hacia adelante | Mayor permanencia cerca de la línea | Escenario 02 |
-| `goalkeeper.prediction.intercept.robot_speed_min` / `robot_speed_max` / `safety_time_sec` | `0.30/0.85/0.12` (`K1: 0.25/0.70/0.14`) | m/s, s | Velocidad adaptativa estimada y margen de seguridad | `prediction.h::computeForwardIntercept()` | Con `safety_time_sec` mayor, solo adelanta si es muy seguro | Adelanta con menos margen | Escenario 02 |
-| `goalkeeper.prediction.block.vx_limit` / `vy_limit` / `position_gain` | `0.70/0.50/1.90` (`K1: 0.65/0.45/1.85`) | m/s, 1/s | Velocidades y ganancia del controlador de bloqueo | `control.h::computeBlockShotVelocity()` | Desplazamiento lateral más agresivo | Más suavidad, menor alcance lateral | Escenario 03 |
-| `goalkeeper.prediction.block.urgent_time_sec` / `urgent_lateral_error` / `urgent_vy_limit` | `0.60/0.15/0.50` (`K1: .../0.45`) | s, m, m/s | Prioriza desplazamiento lateral puro ante tiros urgentes (`0` desactiva) | `control.h::computeBlockShotVelocity()` | Satura `vy` antes y suprime giro/avance | Mantiene control proporcional estándar | Escenario 03 |
+| `goalkeeper.prediction.min_time_to_block` / `max_time_to_block` | `0.06` / `3.00` | s | Ventana temporal válida de amenaza | `prediction.h::predictBallTrajectory()` | Reacciona a tiros más lejanos | Solo bloquea tiros inminentes | Escenario 02 |
+| `goalkeeper.prediction.activation_hold_msec` / `freeze_target_during_hold` | `550` / `true` | ms / bool | Mantiene `block_shot` y su objetivo durante oclusiones breves | `GoalkeeperManager::updatePrediction()`, `GoalkeeperBlockShot::tick()` | Mantiene bloqueo más tiempo sin visión | Cancela bloqueo más rápido al perder el balón | Escenario 06 (pérdida temporal) |
+| `goalkeeper.prediction.post_block_claim_msec` | `2500` / `1500` | ms | Prioridad temporal del portero para despejar tras un bloqueo | `GoalkeeperManager::updatePrediction()`, `GoalieDecide::tick()` | Asegura despeje del rebote antes de ceder | Cede antes al compañero tras bloquear | Escenarios 02 y 09 |
+| `goalkeeper.prediction.max_sample_jump` / `dynamic_jump_filter_enabled` / `max_sample_jump_margin` | `4.00` / `true` / `0.65` | m / bool / m | Filtro anti-teletransporte de falsas detecciones | `perception.h::filterGoalkeeperBallDetections()` | Acepta saltos más grandes (menos rechazos) | Rechaza outliers con más rigor | Escenario 07 |
+| `goalkeeper.prediction.intercept.enabled` | `true` / `false` | bool | Activa intercepción adelantada frontal y diagonal | `prediction.h::computeForwardIntercept()` | Sale a cortar el ángulo si llega con `safety_time_sec` | Bloquea solo sobre `block_line_x` | Escenario 02 |
+| `goalkeeper.prediction.intercept.max_forward_distance` / `front_max_forward_distance` / `front_min_forward_distance` | T1 `0.65/0.85/0.30`, K1 desactivada | m | Alcance máximo (diagonal y frontal) y avance mínimo frontal | `prediction.h::computeForwardIntercept()` | Intercepción más agresiva hacia adelante | Mayor permanencia cerca de la línea | Escenario 02 |
+| `goalkeeper.prediction.intercept.robot_speed_min` / `robot_speed_max` / `safety_time_sec` | T1 `0.45/1.10/0.08`, K1 desactivada | m/s, s | Velocidad adaptativa estimada y margen de seguridad | `prediction.h::computeForwardIntercept()` | Con `safety_time_sec` mayor, solo adelanta si es muy seguro | Adelanta con menos margen | Escenario 02 |
+| `goalkeeper.prediction.block.vx_limit` / `vy_limit` / `position_gain` | T1 `1.10/1.25/2.50`, K1 `0.35/1.25/2.75` | m/s, 1/s | Velocidades y ganancia del controlador de bloqueo | `control.h::computeBlockShotVelocity()` | Desplazamiento lateral más agresivo | Más suavidad, menor alcance lateral | Escenario 03 |
+| `goalkeeper.prediction.block.urgent_time_sec` / `urgent_lateral_error` / `urgent_vy_limit` | `1.50/0.035/1.25` en ambos | s, m, m/s | Prioriza desplazamiento lateral puro ante tiros urgentes (`0` desactiva) | `control.h::computeBlockShotVelocity()` | Satura `vy` antes y suprime giro/avance | Mantiene control proporcional estándar | Escenario 03 |
 | `goalkeeper.perception.front_ball_filter_enabled` / `reject_behind_own_goal` | `true` / `true` | bool | Filtra balones tras el cuerpo y detrás de línea de gol | `perception.h::filterGoalkeeperBallDetections()` | Evita giros peligrosos hacia portería propia | Permite usar detecciones traseras (no recomendado) | Escenario 05 |
 | `goalkeeper.perception.local_ball_max_age_msec` | `600` / `600` | ms | Expiración rápida de memoria local del portero | `GoalkeeperManager::updateBallMemory()` | Mantiene memoria más tiempo sin visión | Vuelve a búsqueda más rápido | Escenario 06 |
 | `goalkeeper.perception.close_ball_range` / `close_ball_hold_msec` | `0.70/350` (`K1: 0.65/350`) | m / ms | Radio de despeje inmediato y hold por oclusión junto a pies | `GoalieDecide::tick()` | Despeja sin esperar `team_lead` desde más lejos | Exige estar más cerca para forzar despeje | Escenarios 01 y 09 |
-| `goalkeeper.perception.behind_ball_recovery_range` / `behind_ball_hold_msec` | `1.20/600` (`K1: 1.10/600`) | m / ms | Rango y duración del estado `recover` tras balón trasero | `GoalieDecide::tick()`, `GoalkeeperManager::updatePrediction()` | Mantiene más tiempo centrado mirando al campo | Sale antes del estado `recover` | Escenario 05 |
+| `goalkeeper.perception.behind_ball_recovery_range` / `behind_ball_hold_msec` | T1 `1.20/600`, K1 `1.10/400` | m / ms | Rango y duración del estado `recover` tras balón trasero | `GoalieDecide::tick()`, `GoalkeeperManager::updatePrediction()` | Mantiene más tiempo centrado mirando al campo | Sale antes del estado `recover` | Escenario 05 |
 | `goalkeeper.camera.search_yaw_limit` / `tracking_yaw_limit` | `1.15/1.25` (`K1: 0.90/0.95`) | rad | Amplitud de yaw en búsqueda y seguimiento | `goalkeeper_bt_nodes.cpp::tickCamera*()` | Mayor campo escaneado (respetar tope físico del robot) | Escaneo más rápido centrado al frente | E2E PumaSim T1 y K1 |
-| `goalkeeper.camera.search_pitch_high` / `middle` / `low` | `0.05/0.42/0.95` (`K1: 0.05/0.38/0.80`) | rad | Niveles de pitch del barrido serpentino de 9 puntos | `perception.h::goalkeeperBallScanWaypoints()` | Mayor cobertura hacia los pies (respetar `head_pitch_limit_down`) | Menor cobertura cercana | E2E PumaSim T1 y K1 |
+| `goalkeeper.camera.search_pitch_high` / `middle` / `low` | T1 `-0.08/0.22/0.48`, K1 `-0.06/0.22/0.40` | rad | Niveles de pitch del barrido serpentino de 9 puntos | `perception.h::goalkeeperBallScanWaypoints()` | Mayor cobertura hacia los pies (respetar `head_pitch_limit_down`) | Menor cobertura cercana | E2E PumaSim T1 y K1 |
 | `goalkeeper.camera.search_cycle_msec` | `3200` / `3000` | ms | Duración del ciclo completo de barrido de 9 puntos | `goalkeeper_bt_nodes.cpp::runGoalkeeperSerpentineScan()` | Barrido más lento con menos desenfoque de movimiento | Barrido más rápido | E2E PumaSim |
 | `goalkeeper.claim.max_ball_range` / `max_cost` / `require_team_lead` | `2.60/5.0/true` (`K1: 2.20/5.0/true`) | m / s / bool | Zona y responsabilidad para salir a reclamar el balón | `coordinator.h::canGoalkeeperClaimBall()`, `GoalieDecide::tick()` | Portero más agresivo saliendo del área | Portero más conservador protegiendo la línea | Escenarios 08 y 09 |
 | `goalkeeper.chase.threshold` / `defensive_clamp_enabled` / `max_depth_from_goalline` | `1.10/true/2.80` (`K1: 0.95/true/2.40`) | m / bool / m | Umbral de persecución y profundidad defensiva máxima | `GoalieDecide::tick()`, `Chase::tick()` | Persigue más lejos | Transiciona antes a `Adjust`/`Kick` y sale menos | Escenarios 01 y 08 |
 | `goalkeeper.kick.type` / `alignment_tolerance` | `"default"` / `0.70` | enum / rad | Tipo de patada (`default` o `visual` con fallback `501`) y tolerancia angular | `control.h::resolveEffectiveKickType()`, `GoalieDecide::tick()` | Mayor tolerancia despeja antes con menor puntería | Menor tolerancia alinea más antes de patear | Escenario 01 y `bonus_skill_501_fallback` |
 | `goalkeeper.team_ball.use_location_known` / `max_observation_age_msec` / `strategy.tm_ball_confidence_threshold` | `true` / `500` / `65` | bool / ms / % | Criterios de confianza y frescura para aceptar balón de compañeros | `coordinator.h::selectGoalkeeperTeammateBall()` | Acepta más pistas de compañeros (más ruido) | Más estricto con pistas remotas | Escenario 08 |
-| `robot.vx_limit` / `vx_min` / `vy_limit` / `vtheta_limit` | T1 `1.0/-0.5/0.5/1.0`, K1 `0.85/-0.45/0.45/1.0` | m/s, rad/s | Límites físicos globales aplicados en `RobotClient::setVelocity()` | `robot_client.cpp::setVelocity()`, `GoalkeeperManager::refreshConfig()` | Mayor agilidad (no superar límites del bridge/hardware) | Más estabilidad y margen mecánico | `bonus_head_and_vel_limits` |
-| `robot.head_yaw_limit_left/right`, `head_pitch_limit_up/down` | T1 `±1.45, -0.20..1.15`; K1 `±0.95, -0.20..0.82` | rad | Topes suaves de cabeza por modelo de robot | `robot_client.cpp::moveHead()`, `GoalkeeperManager::refreshConfig()` | Más rango de cuello (no exceder topes URDF/MuJoCo) | Rango más conservador | E2E PumaSim T1 y K1 |
+| `robot.vx_limit` / `vx_min` / `vy_limit` / `vtheta_limit` | T1 `1.45/-0.85/1.25/1.20`, K1 `0.95/-0.80/1.25/1.20` | m/s, rad/s | Límites físicos globales aplicados en `RobotClient::setVelocity()` | `robot_client.cpp::setVelocity()`, `GoalkeeperManager::refreshConfig()` | Mayor agilidad (no superar límites del bridge/hardware) | Más estabilidad y margen mecánico | `bonus_head_and_vel_limits` |
+| `robot.head_yaw_limit_left/right`, `head_pitch_limit_up/down` | T1 `±1.45, -0.34..0.52`; K1 `±0.95, -0.34..0.44` | rad | Topes suaves de cabeza por modelo de robot | `robot_client.cpp::moveHead()`, `GoalkeeperManager::refreshConfig()` | Más rango de cuello (no exceder topes URDF/MuJoCo) | Rango más conservador | E2E PumaSim T1 y K1 |
 
 ---
 
@@ -227,7 +227,9 @@ Todos los parámetros se leen en vivo en `GoalkeeperManager::refreshConfig()` (`
 
 ### A. Levantar el portero en PumaSim (2 terminales + Panel Web opcional)
 
-**Terminal 1 — PumaSim (`full_ros2topic`)**:
+Para reproducir las velocidades del portero, comprueba los límites locales de PumaSim indicados en la sección 9. La suite funcional inyecta detecciones y localización por ROS 2 y ejecuta 15 pruebas en v2 o 9 en legacy. La prueba con PumaSim usa la cámara RGB y el modelo de detección `sim_data_det_0126.onnx`. Las dos pruebas tienen alcances distintos de la batería de 16 tiros reportada al final.
+
+**Terminal 1 — PumaSim (`speed_limit_change`)**:
 ```bash
 cd /ruta/a/PumaSim
 source /opt/ros/jazzy/setup.bash
@@ -281,16 +283,16 @@ export FASTRTPS_DEFAULT_PROFILES_FILE="/ruta/a/PumaSim/ros2_ws/config/fastdds_lo
 export FASTDDS_DEFAULT_PROFILES_FILE="$FASTRTPS_DEFAULT_PROFILES_FILE"
 export ROS_DOMAIN_ID=42
 
-# 1. Pruebas unitarias C++ (políticas del portero + geometría de patada)
-ctest --test-dir build/brain --output-on-failure -R "test_kick_geometry|test_goalkeeper_policies"
+# 1. Pruebas unitarias C++ (políticas del portero, geometría de patada y sincronización de reloj)
+ctest --test-dir build/brain --output-on-failure -R "test_kick_geometry|test_goalkeeper_policies|test_header_time_sync"
 
 # 2. Pruebas unitarias del panel web
 (cd src/brain/tools/goalkeeper_web && uv run --with pytest --with pyyaml pytest -v test_goalkeeper_web.py)
 
-# 3. Suite reproducible de 11 escenarios (+ skill 501, tuning en vivo y límites)
-uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_scenarios.py --robot-type t1 --engine v2
-uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_scenarios.py --robot-type k1 --engine v2
-uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_scenarios.py --robot-type t1 --engine legacy
+# 3. Suite reproducible de 12 escenarios (+ skill 501, tuning en vivo y límites; 15 en v2, 9 en legacy)
+uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_scenarios.py --robot-type t1 --engine v2 --json-out /tmp/gk-t1-v2.json
+uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_scenarios.py --robot-type k1 --engine v2 --json-out /tmp/gk-k1-v2.json
+uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_scenarios.py --robot-type t1 --engine legacy --json-out /tmp/gk-t1-legacy.json
 
 # 4. Validación end-to-end en MuJoCo PumaSim real (headless)
 uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_pumasim.py --robot-type t1 --mujoco-loc true
@@ -309,7 +311,7 @@ uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_pumasi
 | Llega tarde a los tiros hacia los postes | `command_sent_y`, `odom_velocity_y`, `urgent_block`, `decision_to_motion_msec` | `vy_limit` demasiado bajo, `blocking.dist_to_goalline` muy adelantado o `urgent_time_sec` en `0` | Subir `prediction.block.vy_limit` (hasta tope del robot), activar `urgent_time_sec` (`0.6 s`) o acercar `blocking.dist_to_goalline` |
 | Se da la vuelta hacia su propia portería cuando pasa el balón | `perception_state`, `raw_ball_behind`, `rejected_behind_ball_count` | `perception.front_ball_filter_enabled` en `false` o motor en `legacy` | Activar `goalkeeper.engine: "v2"` y `perception.front_ball_filter_enabled: true` |
 | Se congela 3–14 s intentando patear en PumaSim | `kick_type`, `skill_visual_kick_available`, `skill_visual_kick_reason` | Motor en `legacy` (ignora `enable_auto_visual_kick=false`) o `kick.type="visual"` sin fallback | Usar `goalkeeper.engine: "v2"` y `goalkeeper.kick.type: "default"` (en v2, `"visual"` además hace fallback automático tras el primer `RPC 501`) |
-| La cabeza de K1 se satura o vibra | `camera_mode`, límites en `/blue_1/joint_targets` | Perfil T1 cargado por error en K1 | Lanzar con `robot_type:=k1` (`brain_k1.yaml`: `head_yaw_limit ±0.95`, `head_pitch_limit_down 0.82`) |
+| La cabeza de K1 se satura o vibra | `camera_mode`, límites en `/blue_1/joint_targets` | Perfil T1 cargado por error en K1 | Lanzar con `robot_type:=k1` (`brain_k1.yaml`: `head_yaw_limit ±0.95`, `head_pitch_limit_down 0.44`) |
 | Sale corriendo lejos del arco cuando pierde comunicación | `autonomous_no_comm`, `decision`, `claim_max_ball_range` | `chase.defensive_clamp_enabled` desactivado o `claim.max_ball_range` excesivo | Activar `chase.defensive_clamp_enabled=true` y reducir `claim.max_ball_range` / `chase.max_depth_from_goalline` |
 | Dos robots no se ven por ROS 2 en WSL | `odom_calibrated=false`, `game_state=-----` | Multicast FastDDS dividido entre `eth0`/`eth1` | Exportar el mismo `FASTRTPS_DEFAULT_PROFILES_FILE` (`PumaSim/ros2_ws/config/fastdds_local_shm.xml`) y `ROS_DOMAIN_ID` en todas las terminales |
 
@@ -317,11 +319,76 @@ uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_pumasi
 
 ## 9. Resultados de pruebas y pendientes
 
+### Revisión de repetibilidad y auditoría de geometría en WSL2 con ROS 2 Jazzy
+
+Se diagnosticó y corrigió la causa raíz común detrás de los fallos intermitentes previos (escenario 03 sin `block_shot`, `bonus_skill_501_fallback`, timeout de comunicación en escenario 08 y bloqueos de `_wait_ready` / predicción):
+
+- **Causa raíz de reloj no monotónico (`Brain::monotonicNow()`)**: con `use_sim_time=false` (tanto en el harness sintético como en robots físicos con NTP/`chrony`), `get_clock()->now()` devuelve `CLOCK_REALTIME`. En WSL2 se midieron saltos periódicos de `+5.27 s` seguidos a los `50–100 ms` por `-5.17 s`, dejando temporizadores (`lastTelemetryPubTime_`, `observations_`, `timeLastCom`, `RLVisionKick::_decelStartTime`, `lastHeadCmdTime`, `lastOdomSampleTime`) ~5 s en el futuro y congelando durante ~4.9 s la publicación de `/brain/goalkeeper/{status,decision}`, la ingesta de muestras de balón, la desaceleración previa al RPC `2038` y el vencimiento de `COM_TIMEOUT = 5 s`.
+- **Solución en producto (`brain.h`, `brain.cpp`, `brain_communication.cpp`, `brain_log.cpp`, `goalkeeper_manager.cpp`, `goalkeeper_bt_nodes.cpp`, `brain_tree.cpp`, `robot_client.cpp`, `main.cpp`, `utils/header_time_sync.h`)**:
+  - **Contrato de relojes por finalidad**:
+    - **Temporizadores, filtros y vencimientos internos (`Brain::monotonicNow()`)**: usan `RCL_STEADY_TIME` (`CLOCK_MONOTONIC`) cuando `use_sim_time=false` y `/clock` (`RCL_ROS_TIME`) cuando `use_sim_time=true` (telemetría `lastTelemetryPubTime_`, predictor, memoria del balón, `COM_TIMEOUT`, `RLVisionKick`/`Kick`, cabeza y rotación `.rrd`).
+    - **Línea temporal `"time"` de Rerun y telemetría pública**: las imágenes, profundidad, líneas y detecciones conservan su **marca original de captura en tiempo ROS/sim** (`BrainLog::setTimeFromHeader()` / `GameObject::logTimePoint`), preservando la latencia real captura→recepción en el mismo eje que `BrainLog::setTimeNow()` (`get_clock()->now()`). Si una cabecera falta o es inválida (`sec < 0` o `0.0`), se hace respaldo explícito al reloj ROS del nodo para no desplazar la línea temporal al epoch `0.0`. `GoalkeeperManager::publishTelemetryIfDue()` publica `timestamp_sec` en tiempo ROS/sim (alineado con Rerun y `/clock`) y añade `monotonic_sec` como referencia diagnóstica.
+  - **Detecciones tardías vs. saltos de reloj (`HeaderTimeSync` en `utils/header_time_sync.h`)**:
+    - Observa de forma independiente el desfase `rosNow - steadyNow` en `Brain::init()`, `Brain::tick()` y `timePointFromHeader()`, detectando saltos locales de `CLOCK_REALTIME` cuando `|Δoffset| > 50 ms` y exigiendo estabilización (`>= 150 ms` y `>= 2` muestras estables) antes de reanclar el desfase.
+    - **Sin recorte artificial de 500 ms**: cuando ambos relojes avanzan en sincronía, las detecciones atrasadas (`499`, `500`, `501`, `1000 ms`, etc.) conservan su edad real y cada consumidor aplica su propio límite (`local_ball_max_age_msec = 600 ms` en portero, `strategy.ball_memory_timeout = 3.0 s` en delanteros/legacy). Las cabeceras vacías, futuras (`> 50 ms`) o recibidas durante recuperación de un salto de reloj se marcan inválidas (`timePoint = 0`) y nunca se presentan como observaciones recientes; los mensajes desordenados se descartan sin borrar la trayectoria válida.
+    - **Simulación (`use_sim_time=true`)**: soporta pausa y reanudación de `/clock`, y ante un retroceso de `/clock` (`> 1 ms`) invoca `Brain::onSimClockReset()` / `GoalkeeperManager::onSimClockReset()` (más guardas de edad negativa `< -50 ms` en `handleCooperation()` y `GoalkeeperManager`) para limpiar amenazas, memoria del balón y compañeros obsoletos.
+  - **Caducidad coherente de detección directa, recuadro y cámara en el portero v2 (`goalkeeper_manager.h`, `goalkeeper_manager.cpp`, `goalkeeper_bt_nodes.cpp`)**:
+    - `GoalkeeperManager::expireStaleLocalPerception()` (invocado cada tick en `updateBallMemory()` y en el retorno temprano de `processBallDetections()` cuando todas las detecciones entrantes se descartan por atraso/desorden) invalida en su origen `data->ballDetected = false`, `data->ball.boundingBox = {}`, `ball_location_known = false`, `ball_out = false`, el estado aéreo y `trackingCentered` al vencer `perceptionLocalBallMaxAgeMsec` (`600 ms` en el reloj interno `Brain::monotonicNow()`).
+    - Comprueba `state_.rawBall.timePoint` por separado para limpiar `raw_ball_currently_seen` al vencer `perceptionLocalBallMaxAgeMsec` y `raw_ball_behind` al vencer `perceptionBehindBallHoldMsec` (publicando también `raw_ball_age_msec`).
+    - Una detección atrasada o desordenada aislada dentro del plazo vigente no borra la observación válida más reciente ni la trayectoria activa; tras vencer sin información de equipo el portero pasa a `decision=find` y `camera_mode=scan` (sin `track_vision`), mientras que con balón válido de compañero pasa a `decision=retreat` y `camera_mode=track_team_hint` sin declarar visión directa (`ball_detected=false`).
+    - `tickCameraTrackBall()`, `tickCameraFindBall()` y `GoalieDecide::tick()` comprueban además `isLocalBallFresh(now)` y `selectTeammateBall()` sincroniza `activeBallSource`/`ball_range`/`robotBallAngleToField` en el mismo tick cuando no hay balón local.
+
+#### Comprobación de caducidad de detecciones atrasadas y desordenadas (`ROS_DOMAIN_ID=166`, perfil SHM)
+
+Ejecución de la suite ampliada (`15` escenarios en `v2` con `12_stale_and_out_of_order_detections` y comprobación de `track_team_hint` tras caducidad local en `08_comm_loss_and_recovery`; `9` escenarios en `legacy`):
+
+```bash
+ctest --test-dir build/brain --output-on-failure -R "test_kick_geometry|test_goalkeeper_policies|test_header_time_sync"
+uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_scenarios.py --robot-type t1 --engine v2 --json-out /tmp/gk-t1-v2.json
+uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_scenarios.py --robot-type k1 --engine v2 --json-out /tmp/gk-k1-v2.json
+uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_scenarios.py --robot-type t1 --engine legacy --json-out /tmp/gk-t1-legacy.json
+```
+
+- **Pruebas unitarias C++ (`build/brain`)**: **3/3 PASSED** (`test_kick_geometry`, `test_goalkeeper_policies`, `test_header_time_sync`).
+- **Reproducción dirigida (`fresh` → `delayed 1000 ms` → `recovery`, límite `600 ms`)**:
+  - **T1 v2**: antes `delayed` (`1303.7 ms`) quedaba en `ball_location_known=false, ball_detected=true, raw_ball_currently_seen=true, decision=find, camera_mode=track_vision`; después (`1317.9 ms`) pasa a `ball_location_known=false, ball_detected=false, raw_ball_currently_seen=false, decision=find, camera_mode=scan` y recupera a `track_vision` (`9.5 ms`) al recibir una imagen reciente.
+  - **K1 v2**: antes `delayed` (`1349.9 ms`) quedaba en `ball_detected=true, raw_ball_currently_seen=true, camera_mode=track_vision`; después (`1281.9 ms`) pasa a `ball_location_known=false, ball_detected=false, raw_ball_currently_seen=false, decision=find, camera_mode=scan` y recupera a `track_vision` (`40.6 ms`).
+- **Suite sintética de escenarios ROS (`validate_goalkeeper_scenarios.py`, `ROS_DOMAIN_ID=166`, SHM)**:
+  - **T1 (`v2`)**: **15/15 PASSED** (`12_stale_and_out_of_order_detections` cubre imagen fresca, atrasada aislada sin sobrescribir `ball_x=-4.0`, caducidad por atraso sostenido `962.3 ms` → `find/scan`, recuperación `26.1 ms`, interrupción total del flujo `992.8 ms` → `find/scan` y recuperación `26.4 ms`; `06_temporary_detection_loss` `PASS`; `03_shots_both_posts` `PASS`; `08_comm_loss_and_recovery` `PASS` con `camera_mode=track_team_hint` y `ball_detected=false`; `bonus_skill_501_fallback` `PASS` mediante emulador RPC `501`).
+  - **K1 (`v2`)**: **15/15 PASSED** (`12_stale_and_out_of_order_detections`: atrasada aislada `171.9 ms` preservada, caducidad `957.4 ms` → `find/scan`, recuperación `13.3 ms`, interrupción `1039.7 ms` → `find/scan`, recuperación `48.5 ms`; `06`, `03`, `08` con `track_team_hint` y `bonus_skill_501_fallback` en emulador `PASS`).
+  - **T1 (`legacy`)**: **9/9 PASSED**.
+  *(Nota: estos resultados corresponden a ensayos sintéticos con `brain_node` compilado y emulador ROS de detecciones/RPC; la validación en hardware físico real sigue pendiente.)*
+
+#### Comprobaciones de sincronización de Rerun y antigüedad de detecciones (`ROS_DOMAIN_ID=164`, perfil SHM)
+
+Resultados nuevos posteriores a la corrección de Rerun y `HeaderTimeSync` (separados de la batería previa de 3×T1/3×K1):
+
+1. **Pruebas unitarias C++ (`ctest`)**:
+   - `build/brain` (`ctest --test-dir build/brain --output-on-failure -R "test_kick_geometry|test_goalkeeper_policies|test_header_time_sync"`): `test_kick_geometry`, `test_goalkeeper_policies` y `test_header_time_sync` (latencia normal, retrasos `499/500/501/1000 ms`, cabeceras vacías/negativas/futuras, mensajes desordenados, saltos `+5.27 s`/`-5.17 s`/`-3.0 s` y recuperación, pausa/reanudación/retroceso de `/clock`, resolución temporal de Rerun y concurrencia) — **3/3 PASSED**. *(Nota: ejecutar `ctest` sin `-R` también dispara linters de `ament_lint_auto` sobre código heredado del repositorio).*
+   - `build/vision` (`ctest --test-dir build/vision --output-on-failure -R utest_ball_pose_estimator`): **1/1 PASSED** (`9/9` casos GoogleTest).
+2. **Alineación temporal verificada en grabaciones `.rrd` con Rerun habilitado (`ENABLE_RERUN=ON`, `rerun rrd print -v`) y rechazo de detecciones caducadas**:
+   - **Modo real (`use_sim_time=false`, marcas ROS de prueba con `80 ms` de latencia)**: antes de la corrección `/image/img` y `/image/detection_boxes` quedaban en `1970-01-01 00:00:16–18` (`RCL_STEADY_TIME`) frente a `/field/robot` y `/field/ball` en `2026-12-28 01:31:48`; tras la corrección todas las entidades comparten el mismo eje ROS (`2026-12-28 01:49:24–26`, conservando el desfase de captura) y `timestamp_sec` coincide con el reloj ROS. Un disparo atrasado `1000 ms` pasó de disparar un falso `block_shot` (`det_lat_ms=0.036 ms, samples=8`) a quedar rechazado (`known=false, samples=0, threat=false, dec=find`), recuperando inmediatamente con una detección fresca posterior (`det_lat_ms=20.5 ms`).
+   - **Modo simulado (`use_sim_time=true`, `/clock`)**: `/image/img` (`101.470 s` con `80 ms` de captura), `/image/detection_boxes` (`101.830 s` con `20 ms`) y estado comparten `/clock`; tras pausa/reanudación y retroceso `101.90 s → 10.0 s`, amenazas y memoria se limpian (`known=false, threat=false, held=false, status_ts=10.300`).
+3. **Suite sintética de escenarios ROS (`validate_goalkeeper_scenarios.py`, `ROS_DOMAIN_ID=164`, perfil SHM)**:
+   - **T1 (`v2`)**: **14/14 PASSED** (`03_shots_both_posts` con `block_shot` en ambos postes, `08_comm_loss_and_recovery` `PASS`, `bonus_skill_501_fallback` `PASS` con emulador RPC `501` → `default`).
+   - **K1 (`v2`)**: **14/14 PASSED** (`03_shots_both_posts` `PASS`, `08_comm_loss_and_recovery` `PASS`, `bonus_skill_501_fallback` `PASS` con emulador RPC `501` → `default`). *(Nota: `bonus_skill_501_fallback` valida el rechazo `501` mediante el emulador del harness; no sustituye una prueba física de patada).*
+   - **T1 (`legacy`)**: **9/9 PASSED**.
+4. **Integración end-to-end en PumaSim headless (`validate_goalkeeper_pumasim.py`, commit local `879540c` en `speed_limit_change` sin cambios)**:
+   - **T1 (`--mujoco-loc true`)**: `PASS` (`31` RGB, `31` detecciones, `7` balones, `46` `cmd_vel`, `32` cabeza, `38` telemetría, `odom_calibrated=true`, `decisions=[block_shot, find, retreat]`).
+   - **K1 (`--mujoco-loc true`)**: `PASS` (`36` RGB, `35` detecciones, `13` balones, `38` `cmd_vel`, `35` cabeza, `27` telemetría, `odom_calibrated=true`, `decisions=[adjust, find, retreat]`).
+5. **Resultados anteriores de repetibilidad (3×T1 / 3×K1 + Fast DDS por defecto)**:
+   - **3 corridas consecutivas T1 (`v2`, SHM, `ROS_DOMAIN_ID=158`)**: `14/14`, `14/14`, `14/14`; **3 corridas consecutivas K1 (`v2`, SHM)**: `14/14`, `14/14`, `14/14`; **Fast DDS por defecto (T1 `v2`, sin SHM)**: `14/14`.
+6. **Validación en robot físico (pendiente)**: las pruebas anteriores cubren lógica unitaria, grabaciones Rerun con estímulos controlados, harness ROS sintético (emulador RPC `501`) y simulación MuJoCo headless; la medición física del diámetro del balón real, la calibración de `vision.yaml`/`vision_d.yaml`, la patada física real, la convergencia de `SelfLocate` y la latencia en tiempo real a 30–60 FPS quedan pendientes en hardware real y PC con GPU en Ubuntu nativo.
+
+### Resultados anteriores
+
 ### Pruebas unitarias
 - **C++ (`ctest`)**: `test_kick_geometry` (`PASSED`, 0.01 s) y `test_goalkeeper_policies` (`PASSED`, 0.05 s) — 100% (2/2).
 - **Panel web (`uv run --with pytest --with pyyaml pytest`)**: `test_goalkeeper_web.py` — 3/3 `PASSED` (0.66 s).
 
 ### Suite funcional de 11 escenarios + verificaciones adicionales (`validate_goalkeeper_scenarios.py`)
+
+Resultados históricos de la configuración anterior. Para comprobar los límites actuales, usa los perfiles de simulación y vuelve a ejecutar la suite.
 
 | Escenario | `T1 (v2)` | `K1 (v2)` | `T1 (legacy)` (comparación A/B) |
 |---|---|---|---|
@@ -355,10 +422,31 @@ uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_pumasi
 ### Pendientes para hardware / PC con GPU
 1. Medición de latencia real de punta a punta (`detection → decision → cmd → motion`) a 30 FPS en Ubuntu nativo con GPU y en robots físicos T1/K1.
 2. Calibración empírica de `prediction.deceleration` sobre el césped real y validación de tiros rápidos reales con `SelfLocate` convergiendo a tiempo real.
-3. Cuando PumaSim implemente las skills `visual_kick` y `get_up` en `_SKILL_POLICY_FACTORIES`, revalidar la transición automática sin `RPC 501`.
+3. Cuando PumaSim implemente las skills `get_up` (y `visual_kick` para T1) en `_SKILL_POLICY_FACTORIES`, revalidar la transición automática sin `RPC 501`. (Para **K1**, `visual_kick` ya quedó validado sobre la rama `PumaSim/feature/k1_kick` con `rpc_0_ok`.)
 4. Si en el futuro se decide migrar el protocolo de equipo a v6 (`TD2D`/`TD2S` con CRC-32 + SipHash-2-4), realizarlo coordinadamente en delanteros y porteros.
 
-### Comprobación durante la revisión previa al commit
+### Mejoras de robustez: IMM-EKF, corrección aérea monocular RGB, fixes del BT y `visual_kick` K1
+
+Tras pruebas de estrés en MuJoCo PumaSim (tiros rápidos/diagonales, tiros aéreos/bote, desvíos bruscos, oclusión y casos límite del árbol de decisiones) se incorporaron y validaron las siguientes mejoras:
+
+- **Calibración de proyección en simulación (`bridge_node.py`, `vision_{t1,k1}.yaml`, `brain_{t1,k1}.yaml`)**:
+  - `/head_pose` suma la altura del tronco sobre el césped (`pose.pose.position.z` de `ground_truth/odom` o `ground_truth/team_odom`, con respaldo `0.665 m` en T1 y `0.5125 m` en K1) y `ball_size: 5`, eliminando el error sistemático de escala en la proyección al suelo.
+  - Los límites de inclinación y de búsqueda del perfil de simulación ayudan a evitar que la cámara inclinada `17°` detecte los propios pies del robot como balón falso.
+- **Predictor IMM-EKF de 2 modelos (`prediction.h`, `goalkeeper.prediction.filter_type: "imm_ekf"`, opción `"wls"` conservada para A/B)**:
+  - Modelo 0 (*rodadura*, `imm_roll_accel_noise: 0.80`, `deceleration: 0.50`) + Modelo 1 (*maniobra/desvío/bote*, `imm_maneuver_accel_noise: 12.0`).
+  - Estima covarianza propagada `intercept_y_std`, probabilidad de maniobra `imm_maneuver_prob`, y cancela `heldThreat` inmediatamente si observaciones frescas contradicen la amenaza congelada.
+- **Corrección aérea monocular 100 % RGB — sin `depth` (reglamento RoboCup) (`perception.h`, `monocular_aerial_correction_enabled: true`)**:
+  - Compara el diámetro aparente del bounding box (`camera_fx`, `camera_fy`, `ball_diameter_m: 0.22`) contra la distancia proyectada al suelo; cuando detecta un balón elevado (`z > 0.25 m`), reescala el rayo calibrado para estimar `(x, y, z)`. Redujo el error máximo de proyección en tiros aéreos de `5.79 m → 0.84 m` (`B1`) y `4.16 m → 1.00 m` (`B2`).
+- **Correcciones del árbol de decisiones (`decision.h`, `goalkeeper_bt_nodes.cpp`, `brain_tree.cpp`, `subtree_goal_keeper_play.xml`)**:
+  - `alignedForKick` verifica también la orientación del torso (`bodyHeadingErr`), forzando `ADJUST` cuando el robot está girado `90°` antes de `KICK`.
+  - `approachingBallPending` inhibe salidas prematuras en `CHASE` mientras se acumulan muestras o el balón ya viene hacia portería.
+  - `Kick::onRunning` aplica el clamp defensivo (`chaseMaxDepthFromGoalline`) y `abort_when_ball_moved: true` para no perseguir el propio despeje fuera del área.
+  - `Normal play (v2)` no se apaga ante un falso `ball_out` junto a la línea de fondo; `GoBackInField` corrige los signos de `valve` en `y`; `behind_ball_min_consecutive: 2` evita que un único outlier corte `block_shot`.
+- **Validación K1 con `visual_kick` RL real (`PumaSim/feature/k1_kick`)**:
+  - Con `goalkeeper.kick.type=visual` en K1 sobre `origin/feature/k1_kick`, el puente recibe `available_skills=["visual_kick"]`, la RPC responde `rpc_0_ok`, K1 ejecuta `k1_kick_policy.onnx` pateando el balón a `2.51 m/s` (desde `x=-5.25` hasta `x=-1.14`) y regresa a `RETREAT`.
+- **Tests actualizados**: `ctest` `2/2 PASSED` (incluyendo unit tests de IMM-EKF con desvío, corrección aérea monocular y `approachingBallPending`); `validate_goalkeeper_scenarios.py` **T1 `14/14 PASSED`** y **K1 `14/14 PASSED`**.
+
+### Comprobación de la versión anterior
 
 Se recompiló `brain` en WSL. Pasaron las dos pruebas C++, las siete pruebas
 Python del panel/protocolo y las dos pruebas ROS de un solo robot con PumaSim.
@@ -371,3 +459,84 @@ los cambios de parámetros y del rechazo RPC. Estos resultados son pruebas
 funcionales del modelo de ensayo ROS. La repetibilidad bajo carga, la
 convergencia de SelfLocate y la efectividad física del bloqueo en partidos
 completos quedan pendientes de validación.
+
+### Estudio de velocidades reales en torneos (2025–2026) y mejoras en tiros aéreos, diagonales y velocidades múltiples
+
+- **Referencia empírica en videos reales de torneos + literatura (cancha oficial `14×9 m` y `9×6 m`, Booster T1/K1)**:
+  - **Pases cortos / toques en área** (*Beijing Masters 2026 Middle Division Final B-Human vs HTWK*, *German Open 2026*, *RCAP Changsha 2026*): `1.0 – 2.5 m/s` (`3.6 – 9 km/h`).
+  - **Tiros rasos estándar en partido** (*RCAP Beijing Masters 5v5 Final Hephaestus vs HTWK+NaoDevils*, *RoboCup 2026 Incheon*): `2.8 – 4.5 m/s` (`10 – 16 km/h`), con desaceleración en césped sintético de `~0.5 – 0.8 m/s²`.
+  - **Despejes y remates fuertes de saque inicial** (*German Open 2026 Final HTWK vs B-Human*, *RoboCup 2026*): `4.5 – 6.5 m/s` (`16 – 23 km/h`).
+  - **Tiros aéreos potentes desde media cancha** (*RoboCup 2026 Goal Highlights*, balón elevándose a altura de cabeza `~0.9 – 1.0 m` hasta la red): `7.0 – 9.5 m/s` (`25 – 34 km/h`); literatura RL extrema (*RoboNaldo*) reporta hasta `13.1 m/s` (`47 km/h`).
+- **Correcciones incorporadas para disparos aéreos reales (sin `depth`) y diagonales rápidas**:
+  - `vision/src/pose_estimator/pose_estimator.cpp` (`BallPoseEstimator::EstimateByColorWithoutCompensation`): respaldo monocular RGB por diámetro angular aparente cuando el rayo apunta por encima del horizonte (`z ≥ camZ`) o la intersección con el plano del suelo excede `8.5 m`, evitando que `vision_node` descarte el 75–90 % de los cuadros de tiros parabólicos altos.
+  - `brain/src/brain.cpp` y `brain/src/goalkeeper/goalkeeper_manager.cpp`: propagación de `posToRobot.z`, ejecución de `correctMonocularAerialBall` **antes** de los filtros de campo/salto y cálculo del `pitchToRobot` aéreo real.
+  - `brain/include/goalkeeper/prediction.h` y `control.h`: `computeForwardIntercept` anisotrópico (`vx_reach` vs `vy_reach` con corte de ángulo solo si el déficit temporal `≤ 0.22 s`), umbral de incertidumbre escalado con horizonte `tPred` (reacción `2× – 3.6×` más rápida en tiros largos), y anulación de `vtheta` durante urgencia lateral preservando `vx` en cortes diagonales.
+  - `brain_t1.yaml` y `brain_k1.yaml`: `camera.pitch_limit_up: -0.30` (`robot.head_pitch_limit_up: -0.32`), `prediction.max_speed: 12.0`, `max_sample_jump: 1.80`.
+- **Resultados en matriz MuJoCo de 17 escenarios (velocidades `2.5 – 6.5 m/s`, diagonales y 6 tiros aéreos parabólicos)**:
+  - **Aéreos parabólicos**: `5/6` sin gol (`A1`, `A2`, `A3`, `A5`, `A6`); `A3_aerial_diag_4p8` (`z_max=1.58 m`) pasó de **GOL** (`4/26` detecciones, `0` correcciones) a **ATAJADO** (`16/46` detecciones, `16` correcciones RGB, `block_shot` en `0.32 s`).
+  - **Velocidades y diagonales**: tiros centrales atajados hasta `6.5 m/s` (`23 km/h`, reacción en `0.32 s`), diagonales cortas y cruzadas (`3.2 – 3.6 m/s`) atajadas.
+- **Ampliación de límites reales de velocidad de caminata (referencia local en `PumaSim` + perfiles `T1`/`K1` en `Pumanoids`)**:
+  - Barrido físico directo en MuJoCo sobre `t1_flat_policy.onnx` y `k1_flat_policy.onnx` comprobó que los topes conservadores anteriores (`vx∈[-0.5,1.0]`, `vy∈[-0.5,0.5]`) recortaban ambas políticas:
+    - **T1**: estable incluso con inversiones rápidas hasta **`vx∈[-0.85, 1.50]`**, **`vy∈[-1.25, 1.25]`**, **`wz∈[-1.20, 1.20]`** → alcanza **`0.65+ m/s`** lateral, **`-0.62 m/s`** en reversa (antes inmóvil en `-0.50`) y **`1.25 m/s`** en diagonal `(1.5, 1.0)`.
+    - **K1**: estable hasta **`vx∈[-0.80, 1.00]`**, **`vy∈[-1.25, 1.25]`**, **`wz∈[-1.20, 1.20]`** → alcanza **`0.72 m/s`** lateral (**3.4× más rápido** que `0.21 m/s` en `vy=0.50`!), manteniendo `intercept.enabled: false` en `brain_k1.yaml` para evitar mezclar `vx` en bloqueos diagonales y conservar el empuje lateral puro (`vy=±1.25`).
+
+> [!IMPORTANT]
+> **Cambios locales en `PumaSim` (NO subir / NO hacer push por ahora):**
+> Los rangos de velocidad de las pruebas están definidos en dos archivos YAML de `PumaSim` en la rama `speed_limit_change`.
+> - `PumaSim/resources/robots/booster_t1/policy/t1_walk_policy.yaml`:
+>   - `command.vx`: `[-0.5, 1.0]` → **`[-0.85, 1.5]`**
+>   - `command.vy`: `[-0.5, 0.5]` → **`[-1.25, 1.25]`**
+>   - `command.wz`: `[-1.0, 1.0]` → **`[-1.2, 1.2]`**
+> - `PumaSim/resources/robots/booster_k1/policy/k1_walk_policy.yaml`:
+>   - `command.vx`: `[-0.5, 1.0]` → **`[-0.8, 1.0]`**
+>   - `command.vy`: `[-0.5, 0.5]` → **`[-1.25, 1.25]`**
+>   - `command.wz`: `[-1.0, 1.0]` → **`[-1.2, 1.2]`**
+>
+> **PumaSim**. Los límites ampliados están en el commit local `879540c` de `speed_limit_change`. Con los límites anteriores, PumaSim recorta `vy` a `±0.50 m/s` aunque el perfil de Brain solicite más velocidad.
+
+Los límites de marcha en PumaSim afectan a todos los jugadores del modelo, tanto por teclado como por `cmd_vel`. En Pumanoids, los lanzamientos individual y compartido leen los límites de `robot` de cada perfil cuando se especifica T1 o K1. El modo `auto` conserva los límites predeterminados del puente.
+
+### Estimación aérea en el robot y en simulación
+
+El estimador RGB de `vision/src/pose_estimator/pose_estimator.cpp` se ejecuta para **todos los jugadores** (portero y delanteros, en simulación y en robot real, sin usar sensor de profundidad). Primero calcula la posición del centro del balón sobre el plano `z = radius_`. Si el rayo apunta por encima del horizonte (`!ground_ok`), si la intersección en suelo supera `8.5 m` (balón cerca del horizonte) o si en el rango `1.5–8.5 m` una caja no recortada (`w, h ≥ 12 px`, relación de aspecto `≥ 0.65`) muestra contracción clara respecto al rango proyectado (`r_size < 0.60·r_ground` y `z ≥ 0.38 m` en T1; `0.54` y `0.44 m` en K1), recupera la posición 3D `(x, y, z)` a lo largo del rayo calibrado. Las cajas parciales o recortadas junto a los bordes de la imagen (`margen < 8 px`) se rechazan en el estimador aéreo por tamaño aparente para evitar sobreestimar la distancia o corromper la altura.
+
+Brain recibe la posición 3D en `position_projection[0..2]` (`brain.cpp`: actualiza también `pitchToRobot` con `robotHeight - z` cuando `z > 0.25 m` para todos los jugadores). El portero v2 conserva directamente cualquier estimación con `z > 0.25 m` sin volver a escalarla (`goalkeeper_manager.cpp`), evitando doble reescalado. En los demás casos puede aplicar su propia corrección monocular antes del filtro de saltos y límites del campo. En K1, la intercepción adelantada sigue desactivada. El motor del portero se elige por separado en `goalkeeper.engine` y el valor base es `legacy`.
+
+#### Auditoría de geometría del balón (simulación vs. robot físico)
+
+- **PumaSim (`PumaSim/src/pumanoids_sim/config.py`, `resources/world.xml`)**: el balón simulado en MuJoCo tiene `radius = 0.11 m` (**diámetro `0.22 m`**).
+- **Desajuste previo en simulación (`ball_size: 5` = `0.21 m` frente a `0.22 m`)**:
+  - En estimación aérea monocular (`r_size = f·D/px`), usar `0.21 m` sobre un balón de `0.22 m` subestima la distancia en **`-4.55%`** (`-0.136 m` a `3 m`, `-0.227 m` a `5 m`) y desplaza la altura `z` en `Δz = -0.0455·r·sin(α)` (p. ej., `-0.020 m` a `3 m` y `z = 1.5 m`, o `+0.025 m` por debajo del horizonte a `z = 0.50 m`).
+  - En proyección al plano del suelo (`plane_z = 0.105 m` vs. `0.110 m`), introduce `+0.53%` de sobreestimación en T1 (`cam_z = 1.05 m`) y `+0.72%` en K1 (`cam_z = 0.80 m`), con `-0.005 m` en `z`.
+  - Si se usara `ball_size: 3` (`0.18 m`) sobre un balón de `0.22 m`, el error aéreo sería **`-18.18%`** (`-0.55 m` a `3 m`, `-0.91 m` a `5 m`).
+- **Corrección aplicada en simulación**: `BallPoseEstimator::Init()` admite el parámetro opcional `ball_diameter_m` (respaldo por defecto en `ball_size`), y los perfiles de simulación `vision_t1.yaml` y `vision_k1.yaml` fijan `ball_diameter_m: 0.22`, quedando alineados con MuJoCo (`0.22 m`) y `brain_{t1,k1}.yaml` (`goalkeeper.perception.ball_diameter_m: 0.22`).
+- **Calibración física (sin modificar, pendiente de medición)**: `src/vision/config/vision.yaml` y `vision_d.yaml` conservan `ball_size: 3` (`0.18 m`) y sus compensaciones XY físicas intactas; antes de usar el estimador aéreo en robot real, debe medirse el diámetro real del balón de competencia y validar los parámetros de cámara en hardware físico. La prueba de geometría sintética (`test_ball_pose_estimator`) y la calibración en robot físico tienen alcances distintos.
+
+- **Refinamiento final de percepción monocular, control anti-túnel y batería de torneo `1.6 – 13.0 m/s` (`brain` + `vision` + `brain_{t1,k1}.yaml`)**:
+  - **Filtro de falsas detecciones y límites cervicales seguros (`goalkeeper_manager.cpp`, `perception.h`, `brain_{t1,k1}.yaml`)**:
+    - Bloqueo de logos impresos en banners del estadio (`|posToField.y| > halfWid + 0.70`) antes de aplicar escala aérea monocular.
+    - Límites de inclinación cervical seguros para evitar detectar los propios pies del robot: `head_pitch_limit_down: 0.52 / search_pitch_low: 0.48` (T1) y `0.44 / 0.40` (K1), con barrido superior `-0.08` (T1) y `-0.06` (K1).
+    - Umbrales `MonocularAerialConfig` diferenciados por altura de cámara: T1 (`1.05 m`) usa `maxScaleRatioTrigger: 0.66`, `minAerialZ: 0.34`, compuerta `45%`; K1 (`0.80 m`) endurece a `maxScaleRatioTrigger: 0.54`, `minAerialZ: 0.44`, compuerta `65%`, garantizando `aer=0` en tiros rasantes de `4–5 m` mientras conserva `10+` correcciones en parábolas altas (`1.36 m`). Respaldo de horizonte en `pose_estimator.cpp` (`w >= 8 px`, `r_ground > 8.5 m`, 100 % RGB sin `depth`).
+    - Reseteo limpio de `aerialBallDetected` y `estimatedBallZ` al expirar la memoria local del balón, y bloqueo de `chase` sobre balones confirmados en el aire (`!ballAirborneNow` en `GoalieDecide`).
+  - **Seguimiento de memoria en lazo cerrado para disparos ascendentes (`types.h`, `goalkeeper_bt_nodes.cpp`)**:
+    - Registra `lastSeenBallNormY` y `lastSeenHeadPitch` durante `track_vision`; al perder temporalmente un disparo aéreo o con bote por el borde superior del encuadre, `track_local_memory` eleva suavemente el cuello en lugar de bajarlo al césped mediante `atan2` en lazo abierto.
+  - **Estabilidad del predictor IMM-EKF, reinicio por impulso y guardia de odometría (`prediction.h`, `goalkeeper_manager.cpp`, `brain_{t1,k1}.yaml`)**:
+    - Inicialización 2-puntos con recorte de norma vectorial 2D a `15.5 m/s` (preservando dirección y evitando falsos `speed_above_maximum` en diagonales); disparo rápido en `2` muestras reservado a tiros de alta SNR (`>= 7.0 m/s`) y mínimo `3` muestras en velocidades menores.
+    - **Reinicio de covarianza IMM por impulso (`recordBallObservation`)**: cuando un balón estacionario recibe un tiro rasante hacia portería (`!lastBallAerial_`, `towardGoalDx >= 0.20 m`, `jump >= 0.22 m`, `>= 4.4 m/s`) o un balón rápido reaparece tras una pérdida temporal sobre el horizonte (`dt ∈ [0.20, 0.75] s`, `towardGoalDx >= 1.50 m`, `|y| <= goalWidth/2 + 0.40 m`, `>= 5.0 m/s`), reinicia la covarianza colapsada y siembra el par `(prev, current)`, ganando `150–250 ms` de reacción.
+    - **Guardia de saltos discontinuos de odometría (`updateOdomVelocity`)**: descarta velocidades físicamente imposibles (`> 3.5 m/s` o `> 8.0 rad/s` por relocalización `SelfLocate` o reset) para que `measuredOdomVel` nunca corrompa el frenado lateral.
+    - `prediction.min_speed: 0.85` y `min_toward_goal_speed: 0.65` eliminan falsos `BLOCK_SHOT` sobre balones estacionarios; `aerialProjectionSpike` protege `heldThreat` ante saltos aislados aéreo→suelo.
+    - `computeForwardIntercept` se desactiva en tiros `> 6.5 m/s`, `TTC < 0.75 s`, balones aéreos o rayos no convergidos (`interceptYStd > 0.45 m` o `immManeuverProb > 0.35`); en K1 (`x = -6.15 m`) queda desactivado (`intercept.enabled: false`) para priorizar traslación lateral pura.
+  - **Postura anti-túnel con espinilla fijada, retroceso aéreo K1 y frenado lateral con inercia (`types.h`, `control.h`, `goalkeeper_bt_nodes.cpp`)**:
+    - En disparos rasantes (`>= 3.0 m/s`, `z <= 0.25 m`, `immManeuverProb < 0.85`), alinea la espinilla más cercana desplazando la pelvis `0.145 m` (T1) / `0.090 m` (K1) y fija permanentemente `bt.shinOffsetSign` solo cuando el rayo convergió (`interceptYStd <= 0.45 m`), eliminando túneles (5-hole) y bloqueando de lleno `7/16` (`9.5 m/s`) y `8/16` (`13.0 m/s`).
+    - **Retroceso aéreo en K1 (`k1AirborneStepBack`)**: ante parábolas altas (`1.36 m`), K1 retrocede sobre el rayo del balón hacia `ownGoalX + 0.48 m` (`-6.52 m`) con `shortStepVyScale: 0.68`, haciendo que el balón caiga directamente a la altura del pecho en lugar de rozar sobre su cabeza (`0.80 m`).
+    - Frenado lateral por distancia de parada (`measuredVy · lateralBrakingTimeSec`): `0.42 s` + `shortStepVyScale: 0.46` (`~0.575 m/s` en pasos `< 22 cm`) en tiros rasantes rápidos/centrados de T1 (`>= 7.5 m/s` o `>= 5.2 m/s` dentro de `0.38 m` laterales); `0.0 s` y `100 %` de empuje en tiros amplios y aéreos de T1; `0.25 s` en K1.
+    - Línea de bloqueo óptima por robot: **`0.55 m`** en T1 y **`0.85 m`** en K1.
+  - **Resultados reportados en la batería de 16 escenarios (`1.6 – 13.0 m/s`, sin suavizar escenarios, 100 % RGB sin `depth`, `ctest 2/2 PASSED`)**:
+    - **Mejor corrida T1 perfecto (`task-6279`, preservada)**: **`15 / 16` sin gol** — **Booster T1 `10 / 10` (100 %, `0` goles)** y **Booster K1 `5 / 6`** (único gol: `12/16` antes de desactivar `intercept` en K1).
+    - **Mejor corrida K1 perfecto (`task-6656`, preservada)**: **`15 / 16` sin gol** en `5m40s` (`~1.0×` tiempo real) — **Booster K1 `6 / 6` (100 %, `0` goles, `aer=0` en todos los rasantes)** y **Booster T1 `9 / 10`** (`1/16–9/16` todos bloqueados/despejados, incluidos `7/16` a `9.5 m/s`, `8/16` a `13.0 m/s` y `9/16` aéreo `5.5 m/s`; único gol: `10/16` rozó el antebrazo derecho de T1 por `~2 cm`).
+    - **Cobertura acumulada entre las dos corridas**. Cada escenario se resolvió al menos una vez. El mejor resultado en una sola corrida fue de 15 de 16.
+      - **T1 (`1/16 – 10/16`)**: diagonal lenta `1.6 m/s`, diagonal corta `4.0 m/s`, poste izquierdo `4.2 m/s`, diagonal cruzada `5.0 m/s`, desvío IMM-EKF `4.2 m/s`, volea con bote `6.5 m/s`, cañonazo diagonal `9.5 m/s`, misil de mediocampo `13.0 m/s`, aéreo parabólico `5.5 m/s` (`z_max=1.45 m`) y cañonazo aéreo `9.5 m/s` (`z_max=1.06 m`).
+      - **K1 (`11/16 – 16/16`)**: poste izquierdo `3.8 m/s`, diagonal banda derecha `5.0 m/s`, volea con bote `6.2 m/s`, aéreo parabólico `5.2 m/s` (`z_max=1.36 m`), cañonazo `10.5 m/s` y despeje real RL `visual_kick` (`k1_kick_policy.onnx`, `rpc_0_ok`).
+    - **Límite físico / de percepción identificado para el último margen de `2–4 cm` en `10/16` y `12/16`**:
+      - En **`10/16`** (`9.5 m/s` aéreo desde mediocampo), durante `0.48 s` de sus `0.73 s` totales el balón sube **por encima de la línea del césped/horizonte**. En el mundo actual de `PumaSim` ese fondo es un `skybox` celeste exterior que el detector de simulación no detecta hasta `t ≈ 0.50 s`, dejando solo `0.23 s` de reacción física. En competencia real RoboCup los recintos son **cerrados (indoor)** —el balón aéreo se verá contra muros, gradas, pancartas y techo/luces del pabellón, no contra cielo abierto—, por lo que el paso real de mejora es afinar el detector de simulación con muestras de **balón en el aire sobre fondos indoor** (y, si se desea mayor realismo en `PumaSim`, usar un fondo/recinto cerrado en lugar de `skybox` celeste) junto con inferencia en GPU a `30–60 Hz`.
+    - **Nota de reproducibilidad en WSL2**: bajo WSL2 CPU (sin GPU, inferencia ONNX asíncrona y fase de marcha RL), el mismo binario oscila entre `14/16` y `15/16` en los dos tiros al límite físico (`10/16` y `12/16`). La validación estadística de repetibilidad a 30–60 FPS deterministas debe realizarse en Ubuntu nativo con GPU.

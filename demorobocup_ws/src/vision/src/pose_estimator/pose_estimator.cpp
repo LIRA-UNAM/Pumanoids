@@ -105,6 +105,10 @@ void BallPoseEstimator::Init(const YAML::Node &node) {
     use_depth_ = as_or<bool>(node["use_depth"], false);
     const int ball_size = as_or<int>(node["ball_size"], 3);
     radius_ = BallRadiusForSize(ball_size);
+    const float diameter_override = as_or<float>(node["ball_diameter_m"], 0.0f);
+    if (std::isfinite(diameter_override) && diameter_override > 0.05f) {
+        radius_ = 0.5f * diameter_override;
+    }
     downsample_leaf_size_ = as_or<float>(node["down_sample_leaf_size"], 0.01);
     cluster_distance_threshold_ = as_or<float>(node["cluster_distance_threshold"], 0.01);
     fitting_distance_threshold_ = as_or<float>(node["fitting_distance_threshold"], 0.01);
@@ -127,27 +131,129 @@ Pose BallPoseEstimator::ApplyXYCompensation(const Pose &pose) const {
 }
 
 Pose BallPoseEstimator::EstimateByColorWithoutCompensation(
-    const Pose &p_eye2base, const DetectionRes &detection) const {
+    const Pose &p_eye2base,
+    const DetectionRes &detection,
+    const cv::Size &image_size) const {
     const auto &bbox = detection.bbox;
     const cv::Point2f target_uv(
         bbox.x + bbox.width / 2.0f, bbox.y + bbox.height / 2.0f);
     cv::Point3f target_xyz;
-    if (!TryCalculatePositionByIntersection(
-            p_eye2base, target_uv, intr_, radius_, target_xyz)) {
+    const bool ground_ok = TryCalculatePositionByIntersection(
+        p_eye2base, target_uv, intr_, radius_, target_xyz);
+
+    // RoboCup-legal RGB monocular aerial estimator (zero depth sensor, active for all players):
+    // When the ball is airborne (below, near, or above the camera horizon),
+    // ground-plane intersection either fails (ray_z >= 0) or projects too far along the ray.
+    // Use apparent angular diameter + camera ray to recover 3D (x, y, z).
+    // Reject partial/clipped bboxes touching the image border so truncated width/height
+    // never inflates apparent distance or corrupts height.
+    const float w = static_cast<float>(bbox.width);
+    const float h = static_cast<float>(bbox.height);
+    constexpr float kBorderMarginPx = 8.0f;
+    const bool bbox_unclipped =
+        (image_size.width <= 0 || image_size.height <= 0) ||
+        (static_cast<float>(bbox.x) >= kBorderMarginPx &&
+         static_cast<float>(bbox.y) >= kBorderMarginPx &&
+         static_cast<float>(bbox.x + bbox.width) <= static_cast<float>(image_size.width) - kBorderMarginPx &&
+         static_cast<float>(bbox.y + bbox.height) <= static_cast<float>(image_size.height) - kBorderMarginPx);
+    const bool bbox_clean =
+        bbox_unclipped &&
+        std::isfinite(w) && std::isfinite(h) &&
+        w >= 8.0f && h >= 8.0f &&
+        (std::min(w, h) / std::max(w, h)) >= 0.55f &&
+        intr_.fx > 1.0f && intr_.fy > 1.0f;
+
+    auto try_aerial_ray_estimate = [&](cv::Point3f &air_xyz, float &r_size_out) -> bool {
+        if (!bbox_clean) return false;
+        const cv::Point3f ray_eye = intr_.BackProject(target_uv);
+        if (!std::isfinite(ray_eye.x) || !std::isfinite(ray_eye.y) || !std::isfinite(ray_eye.z)) {
+            return false;
+        }
+        const cv::Mat mat_ray_eye =
+            (cv::Mat_<float>(3, 1) << ray_eye.x, ray_eye.y, ray_eye.z);
+        const cv::Mat mat_rot = p_eye2base.getRotationMatrix();
+        const cv::Mat mat_trans = p_eye2base.toCVMat().col(3).rowRange(0, 3);
+        const cv::Mat mat_ray_base = mat_rot * mat_ray_eye;
+        const float ray_norm = static_cast<float>(cv::norm(mat_ray_base));
+        if (!std::isfinite(ray_norm) || ray_norm < 1e-6f) {
+            return false;
+        }
+        const cv::Mat unit_ray = mat_ray_base / ray_norm;
+        if (unit_ray.at<float>(0, 0) <= 0.05f) {
+            return false;
+        }
+        const float diam = 2.0f * radius_;
+        const float r_size = 0.5f * ((intr_.fx * diam) / w + (intr_.fy * diam) / h);
+        if (!std::isfinite(r_size) || r_size < 0.35f || r_size > 12.0f) {
+            return false;
+        }
+        const cv::Mat mat_pos = mat_trans + r_size * unit_ray;
+        const cv::Point3f cand(
+            mat_pos.at<float>(0, 0),
+            mat_pos.at<float>(1, 0),
+            mat_pos.at<float>(2, 0));
+        if (!std::isfinite(cand.x) || !std::isfinite(cand.y) || !std::isfinite(cand.z) ||
+            cand.x <= 0.10f || cand.z < 0.08f || cand.z > 2.60f) {
+            return false;
+        }
+        air_xyz = cand;
+        r_size_out = r_size;
+        return true;
+    };
+
+    if (!ground_ok) {
+        cv::Point3f air_xyz;
+        float r_size = 0.0f;
+        if (try_aerial_ray_estimate(air_xyz, r_size)) {
+            return Pose(air_xyz.x, air_xyz.y, air_xyz.z, 0, 0, 0);
+        }
         return Pose();
     }
+
+    // If ground intersection projects much further than apparent angular diameter,
+    // recover true 3D position along the camera ray for all players.
+    const cv::Mat mat_trans = p_eye2base.toCVMat().col(3).rowRange(0, 3);
+    const float cam_z = mat_trans.at<float>(2, 0);
+    const float r_ground = std::sqrt(
+        (target_xyz.x - mat_trans.at<float>(0, 0)) * (target_xyz.x - mat_trans.at<float>(0, 0)) +
+        (target_xyz.y - mat_trans.at<float>(1, 0)) * (target_xyz.y - mat_trans.at<float>(1, 0)) +
+        (target_xyz.z - cam_z) * (target_xyz.z - cam_z));
+    if (r_ground > 8.5f) {
+        cv::Point3f air_xyz;
+        float r_size = 0.0f;
+        if (try_aerial_ray_estimate(air_xyz, r_size) &&
+            r_size < 0.72f * r_ground &&
+            air_xyz.z >= 0.35f) {
+            return Pose(air_xyz.x, air_xyz.y, air_xyz.z, 0, 0, 0);
+        }
+    } else if (r_ground >= 1.5f && w >= 12.0f && h >= 12.0f &&
+               (std::min(w, h) / std::max(w, h)) >= 0.65f) {
+        // Below-horizon airborne ball (e.g., bounce/lob at 1.5-8.5 m ground projection):
+        // require strong scale contraction so +4 px detector padding on flat ground balls
+        // never triggers a false aerial height.
+        const float scale_thresh = (cam_z > 0.90f) ? 0.60f : 0.54f;
+        const float min_air_z = (cam_z > 0.90f) ? 0.38f : 0.44f;
+        cv::Point3f air_xyz;
+        float r_size = 0.0f;
+        if (try_aerial_ray_estimate(air_xyz, r_size) &&
+            r_size < scale_thresh * r_ground &&
+            air_xyz.z >= min_air_z) {
+            return Pose(air_xyz.x, air_xyz.y, air_xyz.z, 0, 0, 0);
+        }
+    }
+
     return Pose(target_xyz.x, target_xyz.y, target_xyz.z, 0, 0, 0);
 }
 
 Pose BallPoseEstimator::EstimateByColor(const Pose &p_eye2base, const DetectionRes &detection, const cv::Mat &rgb) {
-    const Pose pose = EstimateByColorWithoutCompensation(p_eye2base, detection);
+    const Pose pose = EstimateByColorWithoutCompensation(p_eye2base, detection, rgb.size());
     return pose == Pose() ? pose : ApplyXYCompensation(pose);
 }
 
 Pose BallPoseEstimator::EstimateByDepth(const Pose &p_eye2base, const DetectionRes &detection, const cv::Mat &rgb, const cv::Mat &depth) {
     if (!use_depth_ || depth.empty()) return Pose();
 
-    auto pose = EstimateByColorWithoutCompensation(p_eye2base, detection);
+    auto pose = EstimateByColorWithoutCompensation(p_eye2base, detection, rgb.size());
     if (pose == Pose()) return Pose();
     if (cv::norm(pose.getTranslationVec()) > filter_distance_) {
         return ApplyXYCompensation(pose);

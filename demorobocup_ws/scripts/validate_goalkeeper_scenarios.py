@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Reproducible Phase 5 functional validation suite for Pumanoids Goalkeeper (T1, K1, legacy).
 
-Covers all 11 required scenarios plus RPC 501 skill-unavailable fallback and live ROS parameter tuning
-against real compiled `brain_node` processes. Run in WSL via `uv`:
+Runs 15 checks for v2 (12 scenarios and 3 additional checks) or 9 for legacy
+against compiled `brain_node` processes. Run in WSL via `uv`:
   uv run --no-project --python /usr/bin/python3 scripts/validate_goalkeeper_scenarios.py --robot-type t1
 """
 
@@ -18,6 +18,7 @@ import time
 from typing import Any
 
 import rclpy
+from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
@@ -27,8 +28,9 @@ from booster_interface.msg import LowState, MotorState, Odometer
 from booster_msgs.msg import RpcReqMsg, RpcRespMsg
 from game_controller_interface.msg import GameControlData, RobotInfo, TeamInfo
 from vision_interface.msg import DetectedObject, Detections
+from pumasim_booster_bridge.launch_utils import load_node_parameters_from_yaml
 
-WS_DIR = Path("/mnt/d/Repositorios/Pumanoids/demorobocup_ws")
+WS_DIR = Path(__file__).resolve().parents[1]
 CORNERS = [10.0, 5.0, 10.0, -5.0, 0.5, -1.0, 0.5, 1.0]
 FIELD_LEN = 14.16
 OWN_GOAL_X = -FIELD_LEN / 2.0  # -7.08
@@ -93,7 +95,9 @@ class ScenarioHarness(Node):
         )
         status_qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
-            depth=1,
+            # The harness also processes RPC commands. Preserve intermediate
+            # decisions while the executor is busy with other callbacks.
+            depth=32,
             reliability=ReliabilityPolicy.RELIABLE,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
@@ -193,8 +197,11 @@ class ScenarioHarness(Node):
         num_players: int = 1,
         balls_by_robot: dict[str, list[tuple[float, float, float]]] | None = None,
         field_flip: bool = False,
+        det_delay_ms_by_robot: dict[str, float] | None = None,
+        publish_det_by_robot: dict[str, bool] | None = None,
     ) -> None:
-        now = self.get_clock().now().to_msg()
+        now_time = self.get_clock().now()
+        now = now_time.to_msg()
         gc = GameControlData()
         gc.version = 20
         gc.state = gc_state
@@ -213,6 +220,8 @@ class ScenarioHarness(Node):
         self.pub_gc.publish(gc)
 
         balls_by_robot = balls_by_robot or {}
+        det_delay_ms_by_robot = det_delay_ms_by_robot or {}
+        publish_det_by_robot = publish_det_by_robot or {}
         for rname, r in self.robots.items():
             # When field_flip=True (second half), world coords are rotated 180° into team frame
             # before publishing ground_truth/localization, matching PumaSim MatchSupervisorNode.
@@ -230,8 +239,17 @@ class ScenarioHarness(Node):
             ls.motor_state_serial = [m0, m1]
             self.pubs[rname]["low"].publish(ls)
 
+            if not publish_det_by_robot.get(rname, True):
+                continue
+
             det = Detections()
-            det.header.stamp = now
+            delay_ms = float(det_delay_ms_by_robot.get(rname, 0.0))
+            if delay_ms != 0.0:
+                det.header.stamp = (
+                    now_time - Duration(nanoseconds=int(delay_ms * 1_000_000))
+                ).to_msg()
+            else:
+                det.header.stamp = now
             det.corner_pos = CORNERS
             for bx, by, conf in balls_by_robot.get(rname, []):
                 # bx, by are in world coords; apply same team flip before computing robot frame
@@ -242,11 +260,15 @@ class ScenarioHarness(Node):
                 obj.confidence = float(conf)
                 obj.position = [float(rx_b), float(ry_b), 0.1]
                 obj.position_projection = [float(rx_b), float(ry_b)]
-                # Project approximate bbox for CamTrackBall
+                # Project physically consistent apparent bbox for CamTrackBall & monocular aerial check
                 yaw_b = math.atan2(ry_b, max(0.05, rx_b))
                 cx = max(20.0, min(620.0, 320.0 - (yaw_b / math.radians(62.0)) * 640.0))
-                obj.xmin = int(cx - 18); obj.xmax = int(cx + 18)
-                obj.ymin = 220; obj.ymax = 256
+                fx_sim, fy_sim, cam_z = (349.54, 467.29, 1.05) if r.robot_type == "t1" else (277.45, 252.98, 0.80)
+                r_3d = math.hypot(rx_b, ry_b, max(0.2, cam_z - 0.11))
+                half_w = max(5.0, min(110.0, 0.5 * (fx_sim * 0.22) / max(0.35, r_3d)))
+                half_h = max(5.0, min(110.0, 0.5 * (fy_sim * 0.22) / max(0.35, r_3d)))
+                obj.xmin = int(max(10.0, cx - half_w)); obj.xmax = int(min(630.0, cx + half_w))
+                obj.ymin = int(max(10.0, 240.0 - half_h)); obj.ymax = int(min(470.0, 240.0 + half_h))
                 det.detected_objects.append(obj)
             self.pubs[rname]["det"].publish(det)
 
@@ -395,6 +417,8 @@ def _run_sim(
     dt: float = 0.04,
     num_players: int = 1,
     field_flip: bool = False,
+    det_delay_ms_by_robot: dict[str, float] | None = None,
+    publish_det_by_robot: dict[str, bool] | None = None,
 ) -> None:
     t0 = time.monotonic()
     while (elapsed := time.monotonic() - t0) < duration_sec:
@@ -406,10 +430,49 @@ def _run_sim(
             num_players=num_players,
             balls_by_robot=balls,
             field_flip=field_flip,
+            det_delay_ms_by_robot=det_delay_ms_by_robot,
+            publish_det_by_robot=publish_det_by_robot,
         )
-        _drain_spin(harness)
-        time.sleep(dt)
+        # Keep processing status and RPC messages between observations.
+        # Sleeping after a blocking spin added up to 20 ms to each 40 ms step.
+        deadline = t0 + elapsed + dt
+        while (remaining := deadline - time.monotonic()) > 0:
+            rclpy.spin_once(harness, timeout_sec=remaining)
     _drain_spin(harness)
+
+
+def _run_until(
+    harness: ScenarioHarness,
+    max_duration_sec: float,
+    step_fn,
+    predicate,
+    *,
+    dt: float = 0.04,
+    num_players: int = 1,
+    field_flip: bool = False,
+    det_delay_ms_by_robot: dict[str, float] | None = None,
+    publish_det_by_robot: dict[str, bool] | None = None,
+) -> bool:
+    t0 = time.monotonic()
+    while (elapsed := time.monotonic() - t0) < max_duration_sec:
+        balls = step_fn(elapsed)
+        for r in harness.robots.values():
+            r.step(dt)
+        harness.publish_world(
+            gc_state=3,
+            num_players=num_players,
+            balls_by_robot=balls,
+            field_flip=field_flip,
+            det_delay_ms_by_robot=det_delay_ms_by_robot,
+            publish_det_by_robot=publish_det_by_robot,
+        )
+        deadline = t0 + elapsed + dt
+        while (remaining := deadline - time.monotonic()) > 0:
+            rclpy.spin_once(harness, timeout_sec=remaining)
+        _drain_spin(harness)
+        if predicate():
+            return True
+    return bool(predicate())
 
 
 def _cooldown(harness: ScenarioHarness, sec: float = 1.25, num_players: int = 1) -> None:
@@ -423,7 +486,10 @@ def run_suite(robot_type: str, engine: str, team_id: int) -> dict[str, Any]:
         "engine": engine,
         "scenarios": {},
     }
-    block_x = OWN_GOAL_X + (0.50 if robot_type == "t1" else 0.45)
+    profile = load_node_parameters_from_yaml(
+        WS_DIR / f"install/pumasim_booster_bridge/share/pumasim_booster_bridge/config/brain_{robot_type}.yaml"
+    )
+    block_x = OWN_GOAL_X + profile["goalkeeper.blocking.dist_to_goalline"]
 
     def record(name: str, passed: bool, metrics: dict[str, Any]) -> None:
         results["scenarios"][name] = {"passed": passed, "metrics": metrics}
@@ -469,7 +535,9 @@ def run_suite(robot_type: str, engine: str, team_id: int) -> dict[str, Any]:
         })
 
         # 2. Direct & diagonal shots from different distances
+        _cooldown(harness)
         gk.x, gk.y, gk.theta = block_x, 0.0, 0.0
+        gk.vx = gk.vy = gk.vtheta = 0.0
         gk.decisions_seen.clear()
         shot_max_x = gk.x
         def direct_shot(t: float):
@@ -482,7 +550,9 @@ def run_suite(robot_type: str, engine: str, team_id: int) -> dict[str, Any]:
         shot_max_x = gk.x
 
         # Diagonal shot from further distance toward y=+0.75
+        _cooldown(harness)
         gk.x, gk.y, gk.theta = block_x, 0.0, 0.0
+        gk.vx = gk.vy = gk.vtheta = 0.0
         gk.decisions_seen.clear(); gk.max_cmd_vy = 0.0
         def diag_shot(t: float):
             bx = -1.2 - 3.6 * t
@@ -534,7 +604,8 @@ def run_suite(robot_type: str, engine: str, team_id: int) -> dict[str, Any]:
         _cooldown(harness, 1.25)
         gk.x, gk.y, gk.theta = block_x, 0.0, 0.0
         gk.decisions_seen.clear()
-        _run_sim(harness, 1.1, lambda t: {"blue_1": [(-1.0 - 0.65 * t, 0.0, 92.0)]})
+        # Above the prediction speed threshold, but with insufficient range to reach goal.
+        _run_sim(harness, 1.1, lambda t: {"blue_1": [(-1.0 - 1.2 * t, 0.0, 92.0)]})
         short_decs = list(gk.decisions_seen)
         short_reason = gk.last_status.get("prediction_reason")
         ok4 = ("block_shot" not in short_decs and short_reason == "stops_before_block_line") if engine == "v2" else True
@@ -595,9 +666,11 @@ def run_suite(robot_type: str, engine: str, team_id: int) -> dict[str, Any]:
         jump_before = int(gk.last_status.get("rejected_local_jump_count", 0))
         out_before = int(gk.last_status.get("rejected_outside_field_count", 0))
         def noisy_ball(t: float):
+            # Isolate the observation filters from the preceding shot and the
+            # keeper's response. Both false detections must be in front.
+            gk.x, gk.y, gk.theta = block_x, 0.0, 0.0
             if 0.30 <= t <= 0.54:
-                # Teleport jump + outside-field false positive (posToRobot.x < 15.0m)
-                return {"blue_1": [(-1.0, 3.8, 99.0), (4.0, 5.4, 99.0)]}
+                return {"blue_1": [(0.0, 3.8, 99.0), (1.0, 5.8, 99.0)]}
             return {"blue_1": [(-4.0, 0.1, 88.0)]}
         _run_sim(harness, 0.9, noisy_ball)
         jump_delta = int(gk.last_status.get("rejected_local_jump_count", 0)) - jump_before
@@ -612,8 +685,10 @@ def run_suite(robot_type: str, engine: str, team_id: int) -> dict[str, Any]:
         # 10. Side swap (second half: robot defending +X, rotated 180° by MatchSupervisorNode)
         _cooldown(harness, 1.25)
         gk.x, gk.y, gk.theta = -block_x, 0.0, math.pi  # world +X goal, facing -X
+        gk.vx = gk.vy = gk.vtheta = 0.0
+        _run_sim(harness, 0.3, lambda t: {}, field_flip=True)
         gk.decisions_seen.clear(); gk.max_cmd_vy = 0.0
-        # World shot moving toward +X goal (+6.58) toward robot's left (world y = -0.8 => team y = +0.8)
+        # World shot moving toward +X goal, toward the robot's left.
         _run_sim(
             harness,
             1.0,
@@ -626,6 +701,207 @@ def run_suite(robot_type: str, engine: str, team_id: int) -> dict[str, Any]:
             "max_cmd_vy": round(gk.max_cmd_vy, 3),
             "intercept_y_team": round(float(gk.last_status.get("intercept_y", 0.0)), 3),
         })
+
+        # 12. Stale / out-of-order detections & stream interruption (v2)
+        if engine == "v2":
+            _cooldown(harness, 1.25)
+            gk.x, gk.y, gk.theta = block_x, 0.0, 0.0
+            gk.vx = gk.vy = gk.vtheta = 0.0
+            max_local_age = float(profile["goalkeeper.perception.local_ball_max_age_msec"])
+
+            # Phase 1: Fresh valid detections -> direct vision & track_vision
+            fresh_ok = _run_until(
+                harness,
+                1.5,
+                lambda _t: {"blue_1": [(-4.0, 0.1, 95.0)]},
+                lambda: (
+                    gk.last_status.get("ball_location_known") is True
+                    and gk.last_status.get("ball_detected") is True
+                    and gk.last_status.get("raw_ball_currently_seen") is True
+                    and gk.last_status.get("camera_mode") == "track_vision"
+                    and gk.last_status.get("decision") != "find"
+                    and 0.0 <= float(gk.last_status.get("local_ball_age_msec", 9999.0)) <= 250.0
+                ),
+            )
+            st_fresh = dict(gk.last_status)
+
+            # Phase 2: Isolated out-of-order / stale detection (1000 ms old at another pos)
+            # while the valid observation is still inside its 600 ms window -> must NOT wipe it.
+            harness.publish_world(
+                gc_state=3,
+                num_players=1,
+                balls_by_robot={"blue_1": [(-1.0, 2.0, 95.0)]},
+                det_delay_ms_by_robot={"blue_1": 1000.0},
+            )
+            _run_sim(
+                harness,
+                0.12,
+                lambda _t: {},
+                publish_det_by_robot={"blue_1": False},
+            )
+            st_isolated = dict(gk.last_status)
+            iso_age = float(st_isolated.get("local_ball_age_msec", 9999.0))
+            isolated_ok = (
+                0.0 <= iso_age < max_local_age - 50.0
+                and st_isolated.get("ball_location_known") is True
+                and st_isolated.get("ball_detected") is True
+                and st_isolated.get("raw_ball_currently_seen") is True
+                and st_isolated.get("camera_mode") == "track_vision"
+                and st_isolated.get("decision") != "find"
+                and abs(float(st_isolated.get("ball_x", 0.0)) - (-4.0)) < 0.35
+            )
+
+            # Phase 3: Sustained stale-only detections (1000 ms old) past local_ball_max_age_msec
+            # -> all direct visibility flags expire and camera switches to scan (no track_vision).
+            stale_expired = _run_until(
+                harness,
+                2.5,
+                lambda _t: {"blue_1": [(-4.0, 0.1, 95.0)]},
+                lambda: (
+                    float(gk.last_status.get("local_ball_age_msec", 0.0)) > max_local_age + 100.0
+                    and float(gk.last_status.get("raw_ball_age_msec", 0.0)) > max_local_age + 100.0
+                    and gk.last_status.get("ball_location_known") is False
+                    and gk.last_status.get("ball_detected") is False
+                    and gk.last_status.get("raw_ball_currently_seen") is False
+                    and gk.last_status.get("decision") == "find"
+                    and gk.last_status.get("camera_mode") == "scan"
+                ),
+                det_delay_ms_by_robot={"blue_1": 1000.0},
+            )
+            _run_sim(
+                harness,
+                0.24,
+                lambda _t: {"blue_1": [(-4.0, 0.1, 95.0)]},
+                det_delay_ms_by_robot={"blue_1": 1000.0},
+            )
+            st_stale = dict(gk.last_status)
+            stale_ok = (
+                stale_expired
+                and float(st_stale.get("local_ball_age_msec", 0.0)) > max_local_age
+                and float(st_stale.get("raw_ball_age_msec", 0.0)) > max_local_age
+                and st_stale.get("ball_location_known") is False
+                and st_stale.get("ball_detected") is False
+                and st_stale.get("raw_ball_currently_seen") is False
+                and st_stale.get("decision") == "find"
+                and st_stale.get("camera_mode") == "scan"
+                and st_stale.get("active_ball_source") == "none"
+                and st_stale.get("perception_state") == "searching"
+            )
+
+            # Phase 4: Recovery on fresh detection -> direct visibility & track_vision restored.
+            rec1_ok = _run_until(
+                harness,
+                2.0,
+                lambda _t: {"blue_1": [(-4.0, 0.1, 95.0)]},
+                lambda: (
+                    gk.last_status.get("ball_location_known") is True
+                    and gk.last_status.get("ball_detected") is True
+                    and gk.last_status.get("raw_ball_currently_seen") is True
+                    and gk.last_status.get("camera_mode") == "track_vision"
+                    and gk.last_status.get("decision") != "find"
+                    and 0.0 <= float(gk.last_status.get("local_ball_age_msec", 9999.0)) <= 300.0
+                ),
+            )
+            st_rec1 = dict(gk.last_status)
+
+            # Phase 5: Complete detection stream interruption -> expires coherently to find + scan.
+            drop_expired = _run_until(
+                harness,
+                2.5,
+                lambda _t: {},
+                lambda: (
+                    float(gk.last_status.get("local_ball_age_msec", 0.0)) > max_local_age + 100.0
+                    and float(gk.last_status.get("raw_ball_age_msec", 0.0)) > max_local_age + 100.0
+                    and gk.last_status.get("ball_location_known") is False
+                    and gk.last_status.get("ball_detected") is False
+                    and gk.last_status.get("raw_ball_currently_seen") is False
+                    and gk.last_status.get("decision") == "find"
+                    and gk.last_status.get("camera_mode") == "scan"
+                ),
+                publish_det_by_robot={"blue_1": False},
+            )
+            _run_sim(
+                harness,
+                0.24,
+                lambda _t: {},
+                publish_det_by_robot={"blue_1": False},
+            )
+            st_drop = dict(gk.last_status)
+            drop_ok = (
+                drop_expired
+                and float(st_drop.get("local_ball_age_msec", 0.0)) > max_local_age
+                and float(st_drop.get("raw_ball_age_msec", 0.0)) > max_local_age
+                and st_drop.get("ball_location_known") is False
+                and st_drop.get("ball_detected") is False
+                and st_drop.get("raw_ball_currently_seen") is False
+                and st_drop.get("decision") == "find"
+                and st_drop.get("camera_mode") == "scan"
+                and st_drop.get("active_ball_source") == "none"
+            )
+
+            # Phase 6: Recovery after stream interruption -> direct vision & track_vision restored.
+            rec2_ok = _run_until(
+                harness,
+                2.0,
+                lambda _t: {"blue_1": [(-4.0, 0.1, 95.0)]},
+                lambda: (
+                    gk.last_status.get("ball_location_known") is True
+                    and gk.last_status.get("ball_detected") is True
+                    and gk.last_status.get("raw_ball_currently_seen") is True
+                    and gk.last_status.get("camera_mode") == "track_vision"
+                    and gk.last_status.get("decision") != "find"
+                    and 0.0 <= float(gk.last_status.get("local_ball_age_msec", 9999.0)) <= 300.0
+                ),
+            )
+            st_rec2 = dict(gk.last_status)
+
+            ok12 = fresh_ok and isolated_ok and stale_ok and rec1_ok and drop_ok and rec2_ok
+            record("12_stale_and_out_of_order_detections", ok12, {
+                "fresh": {
+                    "ok": fresh_ok,
+                    "age_ms": round(float(st_fresh.get("local_ball_age_msec", -1.0)), 1),
+                    "decision": st_fresh.get("decision"),
+                    "camera_mode": st_fresh.get("camera_mode"),
+                },
+                "isolated_stale": {
+                    "ok": isolated_ok,
+                    "age_ms": round(iso_age, 1),
+                    "ball_x": round(float(st_isolated.get("ball_x", 0.0)), 2),
+                    "ball_detected": st_isolated.get("ball_detected"),
+                    "camera_mode": st_isolated.get("camera_mode"),
+                },
+                "stale_expired": {
+                    "ok": stale_ok,
+                    "age_ms": round(float(st_stale.get("local_ball_age_msec", -1.0)), 1),
+                    "raw_age_ms": round(float(st_stale.get("raw_ball_age_msec", -1.0)), 1),
+                    "known": st_stale.get("ball_location_known"),
+                    "detected": st_stale.get("ball_detected"),
+                    "raw_seen": st_stale.get("raw_ball_currently_seen"),
+                    "decision": st_stale.get("decision"),
+                    "camera_mode": st_stale.get("camera_mode"),
+                },
+                "recovery_after_stale": {
+                    "ok": rec1_ok,
+                    "age_ms": round(float(st_rec1.get("local_ball_age_msec", -1.0)), 1),
+                    "decision": st_rec1.get("decision"),
+                    "camera_mode": st_rec1.get("camera_mode"),
+                },
+                "stream_interruption": {
+                    "ok": drop_ok,
+                    "age_ms": round(float(st_drop.get("local_ball_age_msec", -1.0)), 1),
+                    "known": st_drop.get("ball_location_known"),
+                    "detected": st_drop.get("ball_detected"),
+                    "raw_seen": st_drop.get("raw_ball_currently_seen"),
+                    "decision": st_drop.get("decision"),
+                    "camera_mode": st_drop.get("camera_mode"),
+                },
+                "recovery_after_drop": {
+                    "ok": rec2_ok,
+                    "age_ms": round(float(st_rec2.get("local_ball_age_msec", -1.0)), 1),
+                    "decision": st_rec2.get("decision"),
+                    "camera_mode": st_rec2.get("camera_mode"),
+                },
+            })
 
         # Bonus A: Skill 501 fallback (request visual kick -> bridge returns 501 -> fallback to default)
         if engine == "v2":
@@ -664,14 +940,15 @@ def run_suite(robot_type: str, engine: str, team_id: int) -> dict[str, Any]:
             })
 
         # Check head limits compliance for robot type
-        yaw_cap = 1.46 if robot_type == "t1" else 0.96
-        pitch_cap = 0.66
-        vx_cap = 1.01 if robot_type == "t1" else 0.86
-        vx_min = -0.51 if robot_type == "t1" else -0.46
-        vy_cap = 0.51 if robot_type == "t1" else 0.46
+        yaw_cap = profile["robot.head_yaw_limit_left"] + 0.01
+        pitch_cap = profile["robot.head_pitch_limit_down"] + 0.01
+        pitch_min = profile["robot.head_pitch_limit_up"] - 0.01
+        vx_cap = profile["robot.vx_limit"] + 0.01
+        vx_min = profile["robot.vx_min"] - 0.01
+        vy_cap = profile["robot.vy_limit"] + 0.01
         head_ok = (
             gk.cmd_count > 0 and gk.max_abs_head_yaw <= yaw_cap
-            and gk.max_head_pitch <= pitch_cap and gk.min_head_pitch >= -0.21
+            and gk.max_head_pitch <= pitch_cap and gk.min_head_pitch >= pitch_min
             and gk.max_abs_vx <= vx_cap and gk.min_vx >= vx_min
             and gk.max_abs_vy <= vy_cap
         )
@@ -690,6 +967,10 @@ def run_suite(robot_type: str, engine: str, team_id: int) -> dict[str, Any]:
 
     # === Multi-robot scenarios (8: comm loss & recovery, 9: goalie vs striker contest, 11: striker regression) ===
     if engine == "v2":
+        # The goalkeeper reuses the same topic names in a new process.
+        # Recreate the DDS participant to avoid retaining the old endpoints.
+        rclpy.shutdown()
+        rclpy.init()
         gk2 = SimRobot("blue_1", robot_type, block_x, 0.0, 0.0)
         st2 = SimRobot("blue_2", robot_type, -2.5, 0.3, 0.0)
         h2 = ScenarioHarness(team_id + 1, [gk2, st2])
@@ -702,7 +983,8 @@ def run_suite(robot_type: str, engine: str, team_id: int) -> dict[str, Any]:
             player_id=2, role="striker", num_players=2, engine="v2", enable_com=True,
         )
         try:
-            assert _wait_ready(h2, "blue_1", 2) and _wait_ready(h2, "blue_2", 2)
+            assert _wait_ready(h2, "blue_1", 2), "goalkeeper did not become ready in the two-player test"
+            assert _wait_ready(h2, "blue_2", 2), "striker did not become ready in the two-player test"
 
             # 9. Goalie & striker contesting ball + 11. Striker regression
             # Case A: Ball at (-2.0, 0.2) near striker -> striker leads & moves (cmd_count > 0), goalie retreats/holds
@@ -742,17 +1024,42 @@ def run_suite(robot_type: str, engine: str, team_id: int) -> dict[str, Any]:
             })
 
             # 8. Comm loss & recovery
-            # Step 1: Striker sees ball (goalie doesn't) -> goalie gets team_ball_reliable=True, decision=retreat (never chase/kick!)
+            # Step 1: Goalkeeper sees fresh ball, then receives only stale 1000 ms detections
+            # while striker reports fresh ball -> keeper expires direct vision & orients to
+            # teammate hint without claiming direct detection.
             _cooldown(h2, 1.25, num_players=2)
             gk2.x, gk2.y, gk2.theta = block_x, 0.0, 0.0
             st2.x, st2.y, st2.theta = -1.5, 0.5, 0.0
-            _run_sim(h2, 1.2, lambda t: {"blue_2": [(0.5, 1.0, 92.0)]}, num_players=2)
+            _run_sim(
+                h2,
+                0.45,
+                lambda t: {"blue_1": [(-3.5, 0.2, 92.0)], "blue_2": [(0.5, 1.0, 92.0)]},
+                num_players=2,
+            )
+            _run_until(
+                h2,
+                2.0,
+                lambda t: {"blue_1": [(-3.5, 0.2, 92.0)], "blue_2": [(0.5, 1.0, 92.0)]},
+                lambda: (
+                    bool(gk2.last_status.get("team_ball_reliable"))
+                    and gk2.last_status.get("ball_location_known") is False
+                    and gk2.last_status.get("ball_detected") is False
+                    and gk2.last_status.get("raw_ball_currently_seen") is False
+                    and gk2.last_status.get("camera_mode") == "track_team_hint"
+                ),
+                num_players=2,
+                det_delay_ms_by_robot={"blue_1": 1000.0},
+            )
             tm_seen = bool(gk2.last_status.get("team_ball_reliable"))
             tm_dec = gk2.last_status.get("decision")
+            tm_cam_mode = gk2.last_status.get("camera_mode")
+            tm_direct = bool(gk2.last_status.get("ball_detected"))
+            tm_raw_seen = bool(gk2.last_status.get("raw_ball_currently_seen"))
 
             # Step 2: Kill striker -> wait 5.8s > COM_TIMEOUT=5s -> autonomous_no_comm=True & goalie still claims ball!
             _stop_procs([p_st])
-            _run_sim(h2, 5.8, lambda t: {"blue_1": [(gk2.x + 1.5, 0.0, 92.0)]}, num_players=2)
+            # Allow time for the last heartbeat, the 5 s timeout and telemetry.
+            _run_sim(h2, 6.5, lambda t: {"blue_1": [(gk2.x + 1.5, 0.0, 92.0)]}, num_players=2)
             auto_no_comm = bool(gk2.last_status.get("autonomous_no_comm"))
             alive_after_loss = int(gk2.last_status.get("alive_teammate_count", -1))
             dec_during_loss = gk2.last_status.get("decision")
@@ -770,6 +1077,9 @@ def run_suite(robot_type: str, engine: str, team_id: int) -> dict[str, Any]:
             ok8 = (
                 tm_seen
                 and tm_dec == "retreat"
+                and tm_cam_mode == "track_team_hint"
+                and not tm_direct
+                and not tm_raw_seen
                 and auto_no_comm
                 and alive_after_loss == 0
                 and dec_during_loss in ("chase", "adjust", "kick")
@@ -779,6 +1089,8 @@ def run_suite(robot_type: str, engine: str, team_id: int) -> dict[str, Any]:
             record("08_comm_loss_and_recovery", ok8, {
                 "team_ball_hint_seen": tm_seen,
                 "team_ball_decision": tm_dec,
+                "team_ball_camera_mode": tm_cam_mode,
+                "team_ball_direct_detected": tm_direct,
                 "autonomous_after_loss": auto_no_comm,
                 "alive_after_loss": alive_after_loss,
                 "decision_during_loss": dec_during_loss,

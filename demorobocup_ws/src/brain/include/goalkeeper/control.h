@@ -77,6 +77,13 @@ struct BlockShotControlInput {
     double urgentVxLimit = 0.40;
     double urgentVyLimit = 0.50;
     double urgentVthetaLimit = 0.0;
+
+    // Odometry-measured lateral velocity in robot frame (m/s) for momentum-aware braking.
+    double measuredVy = 0.0;
+    double lateralBrakingTimeSec = 0.22;
+    // Optional short-step urgent vy scale (< shortStepThresholdM) for precision shin placement.
+    double shortStepVyScale = 1.0;
+    double shortStepThresholdM = 0.22;
 };
 
 struct BlockShotControlOutput {
@@ -123,17 +130,43 @@ inline BlockShotControlOutput computeBlockShotVelocity(const BlockShotControlInp
         vy = std::copysign(safeVyMax, in.targetInRobot.y);
     }
 
-    // Urgent lateral override: prioritize pure lateral coverage over turning/forward drift.
-    if (in.urgentTimeSec > 1e-4 &&
-        in.targetTimeSec <= in.urgentTimeSec &&
+    // Urgent lateral override: prioritize pure lateral (or diagonal forward-cutoff)
+    // translation over body turning whenever lateral demand is high or arrival is imminent.
+    const bool lateralTimeUrgent =
+        in.urgentTimeSec > 1e-4 && in.targetTimeSec <= in.urgentTimeSec;
+    const bool lateralDemandHigh =
+        safeVyMax > 1e-3 && (std::abs(in.targetInRobot.y) / availableTime) >= 0.65 * safeVyMax;
+    if ((lateralTimeUrgent || lateralDemandHigh) &&
         std::abs(in.targetInRobot.y) >= in.urgentLateralError) {
         out.urgentOverride = true;
-        const double uVxMax = std::min(safeVxMax, std::abs(in.urgentVxLimit));
-        const double uVxMin = -std::min(uVxMax, std::abs(in.vxMinLimit));
-        vx = std::clamp(vx, uVxMin, uVxMax);
-        vy = std::copysign(std::min(safeVyMax, std::abs(in.urgentVyLimit)), in.targetInRobot.y);
+        // Preserve full forward vx during diagonal forward cut-offs so the keeper narrows the angle.
+        if (!(in.forwardInterceptActive && in.targetInRobot.x > 0.15)) {
+            const double uVxMax = std::min(safeVxMax, std::abs(in.urgentVxLimit));
+            const double uVxMin = -std::min(uVxMax, std::abs(in.vxMinLimit));
+            vx = std::clamp(vx, uVxMin, uVxMax);
+        }
+        const double uVyMax = std::min(safeVyMax, std::abs(in.urgentVyLimit));
+        const double stepScale = (std::abs(in.targetInRobot.y) < in.shortStepThresholdM)
+            ? std::clamp(in.shortStepVyScale, 0.2, 1.0)
+            : 1.0;
+        vy = std::copysign(stepScale * uVyMax, in.targetInRobot.y);
         const double uVt = std::min(safeVthetaMax, std::abs(in.urgentVthetaLimit));
         vtheta = std::clamp(vtheta, -uVt, uVt);
+    }
+
+    // Momentum-aware lateral stopping-distance brake:
+    // Preserves full urgentVyLimit when starting from rest (overcoming RL walk deadband),
+    // but zeroes vy once the robot is already translating toward targetInRobot.y within its
+    // lateral coasting distance (~0.22 s * |measuredVy|) so it plants cleanly without
+    // overshooting across the ball ray and oscillating.
+    const double yErr = in.targetInRobot.y;
+    const bool movingTowardTarget =
+        std::isfinite(in.measuredVy) &&
+        (yErr * in.measuredVy > 0.0) &&
+        std::abs(in.measuredVy) > 0.15;
+    const double stoppingDist = std::abs(in.measuredVy) * std::max(0.0, in.lateralBrakingTimeSec);
+    if (movingTowardTarget && std::abs(yErr) <= stoppingDist) {
+        vy = 0.0;
     }
 
     out.cmd = clampVelocityToRobotLimits({vx, vy, vtheta}, safeVxMax, safeVxMin, safeVyMax, safeVthetaMax);

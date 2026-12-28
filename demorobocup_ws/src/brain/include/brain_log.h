@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <std_msgs/msg/header.hpp>
 #ifdef BRAIN_ENABLE_RERUN
 #include <rerun.hpp>
 #endif
@@ -34,6 +35,9 @@ public:
 
     // 手动设置时间
     void setTimeSeconds(double seconds);
+
+    // 使用 ROS 消息头的采集时间戳对齐 Rerun 时间轴；头无效时显式回退到节点 ROS 时钟
+    void setTimeFromHeader(const std_msgs::msg::Header &header);
 
     // 暴露 rerun::RecordingStream 一样的接口
     template <typename... Ts>

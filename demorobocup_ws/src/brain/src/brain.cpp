@@ -275,6 +275,11 @@ Brain::~Brain()
 
 void Brain::init()
 {
+    useSimTime_ = get_parameter("use_sim_time").as_bool();
+    headerTimeSync_.observeClocks(
+        this->get_clock()->now().nanoseconds(),
+        steadyClock_.now().nanoseconds(),
+        useSimTime_);
     
     config = std::make_shared<BrainConfig>();
     loadConfig();
@@ -302,7 +307,7 @@ void Brain::init()
     
     // Finish all shared-state initialization before communication threads are
     // allowed to read and publish it.
-    const auto now = get_clock()->now();
+    const auto now = monotonicNow();
     data->lastSuccessfulLocalizeTime = now;
     data->timeLastDet = now;
     data->timeLastLineDet = now;
@@ -469,6 +474,8 @@ void Brain::tick()
     // odometerCallback/calibrateOdom 在同一帧互相覆盖半更新的 Pose2D。
     std::lock_guard<std::recursive_mutex> stateLock(brainStateMutex_);
 
+    observeClocksAndHandleReset();
+
     // 输出 debug & log 相关信息
     logDebugInfo();
     // logObstacleDistance(); // 计算量大, 仅需要时使用
@@ -496,7 +503,7 @@ void Brain::tick()
     // 行为树先写入守门员拦截目标，本帧立即发布给运控。
     pubKickMsg();
     if (lowFrequencyStatusEnable_) {
-        const auto now = get_clock()->now();
+        const auto now = monotonicNow();
         sendModeQueryIfNeeded(now);
         logLowFrequencyDiagnostics(now);
     }
@@ -610,7 +617,7 @@ void Brain::handleSpecialStates() {
     string gameSubStateType = tree->getEntry<string>("gc_game_sub_state_type");
     string gameSubState = tree->getEntry<string>("gc_game_sub_state");
     bool isFreekickKickoffSide = tree->getEntry<bool>("gc_is_sub_state_kickoff_side");
-    auto now = get_clock()->now();
+    auto now = monotonicNow();
 
     const bool normalKickoffState = gameSubStateType == "NONE";
     if (gameState == "SET" && normalKickoffState
@@ -727,7 +734,7 @@ int Brain::selectGoaliePlayerId(bool *communicationHealthy,
     static rclcpp::Time healthySince;
     if (healthy) {
         if (!healthySinceValid) {
-            healthySince = get_clock()->now();
+            healthySince = monotonicNow();
             healthySinceValid = true;
         }
         const bool stable = msecsSince(healthySince) >= stableMs;
@@ -810,9 +817,11 @@ void Brain::handleCooperation() {
     for (int i = 0; i < numOfPlayers; i++) {
         if (i == selfIdx) continue; 
 
+        const double tmAgeMs = msecsSince(tmSnap[i].timeLastCom);
         if (
             data->penalty[i] != PENALTY_NONE 
-            || msecsSince(tmSnap[i].timeLastCom) > COM_TIMEOUT
+            || tmAgeMs < -50.0
+            || tmAgeMs > COM_TIMEOUT
         ) {
             data->markTeamOffline(i);
             tmSnap[i].isAlive = false;
@@ -864,7 +873,7 @@ void Brain::handleCooperation() {
             tmCandidates, static_cast<int>(aliveTmIdxs.size()), config->enableCom);
     }
 
-    static rclcpp::Time lastTmBallPosTime = get_clock()->now();
+    static rclcpp::Time lastTmBallPosTime = monotonicNow();
     const double TM_BALL_TIMEOUT = 1000.; 
     const double RANGE_THRESHOLD = config->tmBallDistThreshold; 
     int trustedTMIdx = -1;
@@ -892,7 +901,7 @@ void Brain::handleCooperation() {
             updateRelativePos(data->tmBall);
 
             tree->setEntry<bool>("tm_ball_pos_reliable", true);
-            lastTmBallPosTime = get_clock()->now();
+            lastTmBallPosTime = monotonicNow();
             if (!tree->getEntry<bool>("ball_location_known")) {
                 log_("update ball.posToField");
                 data->ball.posToField = data->tmBall.posToField;
@@ -919,7 +928,7 @@ void Brain::handleCooperation() {
         teamVisualKickActive = teamVisualKickActive || tmSnap[tmIdx].isInVisualKick;
     }
     if (directedGoalieId > 0 && teamVisualKickActive) {
-        directedGoalieUntil = get_clock()->now() +
+        directedGoalieUntil = monotonicNow() +
             rclcpp::Duration::from_nanoseconds(2000000000LL);
     }
     if (directedGoalieId > 0 && msecsSince(directedGoalieUntil) > 0.0) {
@@ -1073,12 +1082,12 @@ void Brain::handleCooperation() {
             }
         }
         if (minIndex >= 0) {
-            data->tmLastCmdChangeTime = get_clock()->now();
+            data->tmLastCmdChangeTime = monotonicNow();
             data->tmMyCmd = 10 + minIndex + 1; 
             data->tmCmdId += 1;
             data->tmMyCmdId = data->tmCmdId;
             directedGoalieId = minIndex + 1;
-            directedGoalieUntil = get_clock()->now() + rclcpp::Duration::from_nanoseconds(6000000000LL);
+            directedGoalieUntil = monotonicNow() + rclcpp::Duration::from_nanoseconds(6000000000LL);
             tree->setEntry<string>("player_role", "striker");
             log_(format("goalie: clearance handoff, ask player %d to guard goal", minIndex + 1));
         } else {
@@ -1103,7 +1112,7 @@ void Brain::handleCooperation() {
             log_("goalie wants to attack");
             int newGoalieId = cmd - 10;
             directedGoalieId = newGoalieId;
-            directedGoalieUntil = get_clock()->now() + rclcpp::Duration::from_nanoseconds(6000000000LL);
+            directedGoalieUntil = monotonicNow() + rclcpp::Duration::from_nanoseconds(6000000000LL);
             if (newGoalieId == selfId) { 
                 log_("i become goalie");
                 tree->setEntry<string>("player_role", "goal_keeper");
@@ -1170,7 +1179,7 @@ void Brain::updateBallMemory()
     double ballMemTimeout;
     get_parameter("strategy.ball_memory_timeout", ballMemTimeout);
 
-    if (secs > ballMemTimeout)
+    if (!std::isfinite(secs) || secs < -0.05 || secs > ballMemTimeout)
     {
         tree->setEntry<bool>("ball_location_known", false);
         tree->setEntry<bool>("ball_out", false);
@@ -1382,7 +1391,7 @@ void Brain::updateKickoffMemory() {
         || isWaitingForV20SetPlayPreparation
         || isNewOpponentSetPlay) {
         ballPos = data->ball.posToRobot;
-        kickOffTime = get_clock()->now();
+        kickOffTime = monotonicNow();
         tree->setEntry<bool>("wait_for_opponent_kickoff", true);
         waitingForOpponentPrimaryKickoff = isWaitingForKickoffPreparation;
     } else if (tree->getEntry<bool>("wait_for_opponent_kickoff")) {
@@ -1909,7 +1918,7 @@ void Brain::playSound(string soundName, double blockMsecs, bool allowRepeat)
     static rclcpp::Time _lastTime;
     static double _lastBlockMsecs = 0;
 
-    auto now = get_clock()->now();
+    auto now = monotonicNow();
     if (msecsSince(_lastTime) < _lastBlockMsecs) return;
 
     if (_lastSound == soundName && (!allowRepeat)) return;
@@ -1956,7 +1965,7 @@ void Brain::speak(string text, bool allowRepeat)
     }
     
     // else
-    _lastTime = get_clock()->now();
+    _lastTime = monotonicNow();
     std_msgs::msg::String msg;
     msg.data = text;
     pubSpeak->publish(msg);
@@ -1964,20 +1973,108 @@ void Brain::speak(string text, bool allowRepeat)
     _lastText = text;
 }
 
+rclcpp::Time Brain::monotonicNow() const
+{
+    if (useSimTime_) {
+        return this->get_clock()->now();
+    }
+    return steadyClock_.now();
+}
+
 double Brain::msecsSince(rclcpp::Time time)
 {
-    auto now = this->get_clock()->now();
+    if (time.nanoseconds() <= 0) return 1e18;
+    const auto now = (time.get_clock_type() == RCL_STEADY_TIME)
+        ? steadyClock_.now()
+        : this->get_clock()->now();
     if (time.get_clock_type() != now.get_clock_type()) return 1e18;
     return (now - time).nanoseconds() / 1e6;
 }
 
-rclcpp::Time Brain::timePointFromHeader(std_msgs::msg::Header header) {
-    auto stamp = header.stamp;
-    // nanosec == 0 是合法时间戳；旧代码把它改成 1ns，导致视觉帧无法
-    // 与同一时刻的 odom 样本对齐。零时间戳保留为无效值，由调用方回退。
-    if (stamp.sec < 0 || (stamp.sec == 0 && stamp.nanosec == 0))
+void Brain::observeClocksAndHandleReset()
+{
+    const auto rosNow = this->get_clock()->now();
+    const auto steadyNow = steadyClock_.now();
+    if (headerTimeSync_.observeClocks(rosNow.nanoseconds(), steadyNow.nanoseconds(), useSimTime_)) {
+        onSimClockReset(rosNow);
+    }
+}
+
+void Brain::onSimClockReset(const rclcpp::Time &now)
+{
+    if (!data) return;
+    const rclcpp::Time zeroTime(0, 0, now.get_clock_type());
+    data->ballDetected = false;
+    data->ball.timePoint = zeroTime;
+    data->ball.boundingBox = {};
+    data->tmBall.timePoint = zeroTime;
+    data->predictedBallPos.clear();
+    data->ballPosPredictTime = zeroTime;
+    data->ballWillBreach = false;
+    data->reliableBallPredict = false;
+    data->timeLastDet = zeroTime;
+    data->timeLastLineDet = zeroTime;
+    data->lastTick = now;
+    data->kickoffStartTime = zeroTime;
+    data->opponentKickoffStartTime = zeroTime;
+    data->freekickKickoffStartTime = zeroTime;
+    if (ballStateEstimator) {
+        ballStateEstimator->reset();
+    }
+    if (tree) {
+        tree->setEntry<bool>("ball_location_known", false);
+        tree->setEntry<bool>("tm_ball_pos_reliable", false);
+        tree->setEntry<bool>("ball_out", false);
+    }
+    {
+        std::lock_guard<std::mutex> lock(data->tmCommMutex);
+        for (int i = 0; i < HL_MAX_NUM_PLAYERS; ++i) {
+            data->tmStatus[i].isAlive = false;
+            data->tmStatus[i].isLead = false;
+            data->tmStatus[i].isInVisualKick = false;
+            data->tmStatus[i].timeLastCom = zeroTime;
+            data->tmStatus[i].timeLastDirectBallObs = zeroTime;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(odomPoseBufferMutex_);
+        odomPoseBuffer_.clear();
+    }
+    if (goalkeeper) {
+        goalkeeper->onSimClockReset(now);
+    }
+}
+
+rclcpp::Time Brain::rosTimeFromHeader(const std_msgs::msg::Header &header) const
+{
+    const auto &stamp = header.stamp;
+    if (!brain_time::isValidHeaderStamp(stamp.sec, stamp.nanosec)) {
         return rclcpp::Time(0, 0, RCL_ROS_TIME);
+    }
     return rclcpp::Time(stamp.sec, stamp.nanosec, RCL_ROS_TIME);
+}
+
+double Brain::logTimeSecondsFromHeader(const std_msgs::msg::Header &header) const
+{
+    return brain_time::resolveRerunLogTimeSeconds(
+        header.stamp.sec,
+        header.stamp.nanosec,
+        this->get_clock()->now().nanoseconds());
+}
+
+rclcpp::Time Brain::timePointFromHeader(std_msgs::msg::Header header) {
+    const auto rosNow = this->get_clock()->now();
+    const auto steadyNow = steadyClock_.now();
+    const auto res = headerTimeSync_.convert(
+        header.stamp.sec,
+        header.stamp.nanosec,
+        rosNow.nanoseconds(),
+        steadyNow.nanoseconds(),
+        useSimTime_);
+    if (res.simClockReset) {
+        onSimClockReset(rosNow);
+    }
+    return res.timePoint;
 }
 
 
@@ -2105,7 +2202,7 @@ void Brain::gameControlCallback(const game_controller_interface::msg::GameContro
 {
     std::lock_guard<std::recursive_mutex> stateLock(brainStateMutex_);
 
-    data->timeLastGamecontrolMsg = get_clock()->now();
+    data->timeLastGamecontrolMsg = monotonicNow();
     communication->setGameControllerProtocolVersion(msg.version);
     tree->setEntry<bool>("gc_play_stopped", msg.stopped);
     tree->setEntry<int>("gc_set_play", static_cast<int>(msg.set_play));
@@ -2200,7 +2297,7 @@ void Brain::gameControlCallback(const game_controller_interface::msg::GameContro
                 gameSubStateType = "NONE";
                 gameSubState = "PLAY";
                 data->isFreekickKickingOff = true;
-                data->freekickKickoffStartTime = get_clock()->now();
+                data->freekickKickoffStartTime = monotonicNow();
             } else {
                 // 对方定位球恢复后只运行找球/防守站位树；Ball Free 前禁止进入 Kick。
                 gameSubState = "GET_READY";
@@ -2325,8 +2422,17 @@ void Brain::detectionsCallback(const vision_interface::msg::Detections &msg)
     data->camConnected = true;
     auto timePoint = timePointFromHeader(msg.header);
 
-    auto now = get_clock()->now();
-    data->timeLastDet = timePoint; // 用于在调试中输出延迟信息
+    if (timePoint.nanoseconds() <= 0) {
+        // Header invalid, future, or captured during an active wall-clock jump:
+        // do not present uncertain-age observations as fresh detections.
+        return;
+    }
+
+    if (data->timeLastDet.nanoseconds() <= 0 ||
+        data->timeLastDet.get_clock_type() != timePoint.get_clock_type() ||
+        timePoint >= data->timeLastDet) {
+        data->timeLastDet = timePoint; // 用于在调试中输出延迟信息
+    }
 
     auto gameObjects = getGameObjects(msg);
 
@@ -2388,8 +2494,15 @@ void Brain::fieldLineCallback(const vision_interface::msg::LineSegments &msg)
     // rclcpp::Time timePoint(timestamp.sec, timestamp.nanosec);
     auto timePoint = timePointFromHeader(msg.header);
 
-    auto now = get_clock()->now();
-    data->timeLastLineDet = timePoint; // 用于在调试中输出延迟信息
+    if (timePoint.nanoseconds() <= 0) {
+        return;
+    }
+
+    if (data->timeLastLineDet.nanoseconds() <= 0 ||
+        data->timeLastLineDet.get_clock_type() != timePoint.get_clock_type() ||
+        timePoint >= data->timeLastLineDet) {
+        data->timeLastLineDet = timePoint; // 用于在调试中输出延迟信息
+    }
 
     vector<FieldLine> lines = {};
     FieldLine line;
@@ -2412,7 +2525,7 @@ void Brain::fieldLineCallback(const vision_interface::msg::LineSegments &msg)
 
 #ifdef BRAIN_ENABLE_RERUN
     { // log processed lines
-        log->setTimeSeconds(timePoint.seconds());
+        log->setTimeFromHeader(msg.header);
         vector<rerun::LineStrip2D> logLinesOnField = {};
         vector<rerun::LineStrip2D> logLinesOnCam = {};
         vector<rerun::LineStrip2D> logLinesOnRobotFrame = {};
@@ -2485,7 +2598,7 @@ void Brain::fieldLineCallback(const vision_interface::msg::LineSegments &msg)
     }
 
     { // log original lines
-        log->setTimeSeconds(timePoint.seconds());
+        log->setTimeFromHeader(msg.header);
         vector<rerun::LineStrip2D> logLinesOnField = {};
         vector<rerun::LineStrip2D> logLinesOnCam = {};
         vector<rerun::LineStrip2D> logLinesOnRobotFrame = {};
@@ -2534,7 +2647,7 @@ void Brain::odometerCallback(const booster_interface::msg::Odometer &msg)
 {
     std::lock_guard<std::recursive_mutex> stateLock(brainStateMutex_);
 
-    const rclcpp::Time callbackTime = get_clock()->now();
+    const rclcpp::Time callbackTime = monotonicNow();
     data->timeLastOdom = callbackTime;
     ++data->odomUpdateCount;
     data->odomBuffer.add(msg, callbackTime);
@@ -2569,7 +2682,7 @@ void Brain::odometerCallback(const booster_interface::msg::Odometer &msg)
 
     // 发布tf变换
     geometry_msgs::msg::TransformStamped transform;
-    transform.header.stamp = callbackTime;
+    transform.header.stamp = get_clock()->now();
     transform.header.frame_id = "odom";
     transform.child_frame_id = "base_link";
     
@@ -2611,7 +2724,7 @@ void Brain::mujocoLocalizationCallback(const booster_interface::msg::Odometer &m
 
     std::lock_guard<std::recursive_mutex> stateLock(brainStateMutex_);
 
-    const rclcpp::Time callbackTime = get_clock()->now();
+    const rclcpp::Time callbackTime = monotonicNow();
     mujocoLocalizationReceived_ = true;
     data->lastSuccessfulLocalizeTime = callbackTime;
     reanchorFrozenPoseToCurrentOdom(Pose2D{msg.x, msg.y, msg.theta});
@@ -2688,10 +2801,8 @@ void Brain::imageCallback(const sensor_msgs::msg::Image &msg)
         std::vector<int> compression_params = {cv::IMWRITE_JPEG_QUALITY, 10}; // 10 表示压缩质量，可以根据需要调整
         cv::imencode(".jpg", image, compressed_image, compression_params);
 
-        // 将压缩后的图像数据传递给 rerun
-        // double time = msg.header.stamp.sec + static_cast<double>(msg.header.stamp.nanosec) * 1e-9;
-        // log->setTimeSeconds(time);
-        log->setTimeSeconds(timePointFromHeader(msg.header).seconds());
+        // 将压缩后的图像数据传递给 rerun（保持与 setTimeNow 相同的 ROS/sim 时间轴及真实采集延迟）
+        log->setTimeFromHeader(msg.header);
         log->log("image/img", rerun::EncodedImage::from_bytes(compressed_image));
 #endif
     }
@@ -3026,6 +3137,7 @@ vector<GameObject> Brain::getGameObjects(const vision_interface::msg::Detections
     // auto timestamp = detections.header.stamp;
     // rclcpp::Time timePoint(timestamp.sec, timestamp.nanosec);
     auto timePoint = timePointFromHeader(detections.header);
+    auto logTimePoint = rosTimeFromHeader(detections.header);
 
     for (int i = 0; i < detections.detected_objects.size(); i++)
     {
@@ -3033,6 +3145,7 @@ vector<GameObject> Brain::getGameObjects(const vision_interface::msg::Detections
         GameObject gObj;
 
         gObj.timePoint = timePoint;
+        gObj.logTimePoint = logTimePoint;
         gObj.label = obj.label;
         gObj.color = obj.color;
 
@@ -3064,9 +3177,15 @@ vector<GameObject> Brain::getGameObjects(const vision_interface::msg::Detections
         if (obj.position_projection.size() >= 2) {
             gObj.posToRobot.x = obj.position_projection[0];
             gObj.posToRobot.y = obj.position_projection[1];
+            if (obj.position_projection.size() >= 3) {
+                gObj.posToRobot.z = obj.position_projection[2];
+            }
         } else if (obj.position.size() >= 2) {
             gObj.posToRobot.x = obj.position[0];
             gObj.posToRobot.y = obj.position[1];
+            if (obj.position.size() >= 3) {
+                gObj.posToRobot.z = obj.position[2];
+            }
         } else {
             continue;
         }
@@ -3074,7 +3193,13 @@ vector<GameObject> Brain::getGameObjects(const vision_interface::msg::Detections
         // 计算角度
         gObj.range = norm(gObj.posToRobot.x, gObj.posToRobot.y);
         gObj.yawToRobot = atan2(gObj.posToRobot.y, gObj.posToRobot.x);
-        gObj.pitchToRobot = pitchToGroundObject(config->robotHeight, gObj.range); // 注意这是一个近似值
+        if (std::isfinite(gObj.posToRobot.z) && gObj.posToRobot.z > 0.25) {
+            gObj.pitchToRobot = std::atan2(
+                config->robotHeight - gObj.posToRobot.z,
+                std::max(0.15, gObj.range));
+        } else {
+            gObj.pitchToRobot = pitchToGroundObject(config->robotHeight, gObj.range); // 注意这是一个近似值
+        }
 
         // 计算对象在 field 坐标系中的位置
         transCoord(
@@ -3097,12 +3222,23 @@ void Brain::detectProcessBalls(const vector<GameObject> &ballObjs)
     static rclcpp::Time lastSeenRealBallTime;
     double bestConfidence = 0;
     int indexRealBall = -1;  // 认为哪一个球是真的, -1 表示没有检测到球
+    double ballMemTimeoutSec = 3.0;
+    get_parameter("strategy.ball_memory_timeout", ballMemTimeoutSec);
+    const double maxBallAgeMs = std::max(500.0, ballMemTimeoutSec * 1000.0);
+    const auto nowCheck = this->monotonicNow();
+    bool sawStaleOrOutOfOrderOnly = !ballObjs.empty();
 
     // 找出最可能的真球
     for (int i = 0; i < ballObjs.size(); i++)
     {
         auto ballObj = ballObjs[i];
         auto oldBall = data->ball;
+
+        if (!brain_time::isObservationFreshAndOrdered(
+                ballObj.timePoint, data->ball.timePoint, nowCheck, maxBallAgeMs)) {
+            continue;
+        }
+        sawStaleOrOutOfOrderOnly = false;
 
         // 防止把天上的灯识别为球
         if (ballObj.posToRobot.x < -0.5 || ballObj.posToRobot.x > 15.0)
@@ -3141,7 +3277,7 @@ void Brain::detectProcessBalls(const vector<GameObject> &ballObjs)
         }
     }
 
-    auto now = this->get_clock()->now();
+    auto now = this->monotonicNow();
 
     if (indexRealBall >= 0)
     { // 检测到球了
@@ -3157,7 +3293,7 @@ void Brain::detectProcessBalls(const vector<GameObject> &ballObjs)
         lastSeenRealBallTime = now;
         data->lose_ball = false;        
     }
-    else
+    else if (!sawStaleOrOutOfOrderOnly)
     { // 没有检测到球
         log->setTimeNow();
         // log->log("image/detection_boxes_realball", rerun::Clear::FLAT);
@@ -3387,7 +3523,11 @@ void Brain::logVisionBox(const rclcpp::Time &timePoint) {
         auto v = data->visionBox.posToField;
 
         rerun::LineStrip2D logLines({{v[0], -v[1]}, {v[2], -v[3]}, {v[4], -v[5]}, {v[6], -v[7]}, {v[0], -v[1]}});
-        log->setTimeSeconds(timePoint.seconds());
+        if (timePoint.get_clock_type() == RCL_ROS_TIME && timePoint.nanoseconds() > 0) {
+            log->setTimeSeconds(timePoint.seconds());
+        } else {
+            log->setTimeNow();
+        }
         log->log(
             "field/visionBox",
             rerun::LineStrips2D(logLines)
@@ -3411,8 +3551,12 @@ void Brain::logDetection(const vector<GameObject> &gameObjects, bool logBounding
     }
     
     // else 
-    rclcpp::Time timePoint = gameObjects[0].timePoint;
-    log->setTimeSeconds(timePoint.seconds());
+    const rclcpp::Time &logTp = gameObjects[0].logTimePoint;
+    if (logTp.get_clock_type() == RCL_ROS_TIME && logTp.nanoseconds() > 0) {
+        log->setTimeSeconds(logTp.seconds());
+    } else {
+        log->setTimeNow();
+    }
 
     map<std::string, rerun::Color> detectColorMap = {
         {"LCross", rerun::Color(0xFFFF00FF)},
@@ -3854,7 +3998,7 @@ void Brain::depthImageCallback(const sensor_msgs::msg::Image &msg)
                 if (grid_occupied[i][j] > 0) {
                     GameObject obj;
                     obj.label = "Obstacle";
-                    obj.timePoint = get_clock()->now();
+                    obj.timePoint = monotonicNow();
                     obj.posToRobot.x = x_min + (i + 0.5) * grid_size;
                     obj.posToRobot.y = y_min + (j + 0.5) * grid_size;
                     obj.confidence = grid_occupied[i][j];
@@ -3893,7 +4037,7 @@ void Brain::depthImageCallback(const sensor_msgs::msg::Image &msg)
 
         
         data->setObstacles(obs_new); // note: 此处不清空超时的旧 obstacles, 而在 tick 中清理
-        log->setTimeSeconds(timePointFromHeader(msg.header).seconds());
+        log->setTimeFromHeader(msg.header);
 #ifdef BRAIN_ENABLE_RERUN
         logDepth(grid_x_count, grid_y_count, grid_occupied, points_robot);
 #endif
@@ -4072,7 +4216,7 @@ void Brain::locoApiResponseCallback(const booster_msgs::msg::RpcRespMsg &msg)
         return;
 
     pendingModeQueryUuid_.clear();
-    const auto now = get_clock()->now();
+    const auto now = monotonicNow();
 
     int status = 0;
     if (!msg.header.empty() && !extractJsonIntField(msg.header, "status", &status)) {
@@ -4539,7 +4683,7 @@ void Brain::logStatusToConsole() {
         );
         prtDebug(msg);
     }
-    data->lastTick = get_clock()->now();
+    data->lastTick = monotonicNow();
 }
 
 string Brain::getComLogString() {

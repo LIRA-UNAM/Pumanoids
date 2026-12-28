@@ -45,7 +45,8 @@ public:
 
 private:
     Pose EstimateByColorWithoutCompensation(const Pose &p_eye2base,
-                                            const DetectionRes &detection) const;
+                                            const DetectionRes &detection,
+                                            const cv::Size &image_size) const;
     Pose ApplyXYCompensation(const Pose &pose) const;
 
     float radius_;

@@ -30,6 +30,7 @@
 
 #include "RoboCupGameControlData.h"
 #include "team_communication_msg.h"
+#include "utils/header_time_sync.h"
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -148,10 +149,27 @@ public:
 
     double msecsSince(rclcpp::Time time);
 
+    // Monotonic elapsed clock for internal timers, filters, and timeouts:
+    // uses ROS /clock when use_sim_time is true, and RCL_STEADY_TIME
+    // (CLOCK_MONOTONIC) otherwise so wall-clock NTP/Hyper-V steps never
+    // freeze telemetry, ball observations, kick timers, or comm timeouts.
+    rclcpp::Time monotonicNow() const;
+
     bool isFreekickStartPlacing();
 
-    // 从 msg 的 header 中获取时间点
+    // 从 msg 的 header 中获取内部单调时钟时间点（检测时钟跳变，不把延迟消息伪装为最新）
     rclcpp::Time timePointFromHeader(std_msgs::msg::Header header);
+
+    // 从 msg 的 header 中提取原始 ROS/sim 采集时间戳（用于 Rerun 对齐）；头无效时返回 0
+    rclcpp::Time rosTimeFromHeader(const std_msgs::msg::Header &header) const;
+
+    // 返回用于 Rerun "time" 时间轴的秒数：优先保留原始 ROS/sim 采集时间，头无效时显式回退节点 ROS 时钟
+    double logTimeSecondsFromHeader(const std_msgs::msg::Header &header) const;
+
+    // 独立观测 ROS 与单调时钟；use_sim_time=true 且 /clock 倒退时重置过期状态
+    void observeClocksAndHandleReset();
+
+    void onSimClockReset(const rclcpp::Time &now);
 
     // 播放 sound_play node 的预定义声音, soundName 为声音名, 在 blockMsecs 时间内, 不接受新的声音. allowRepeat 为 false 时, 如果上一次播放的声音与本次播放的相同, 则不重复播放
     void playSound(string soundName, double blockMsecs = 1000, bool allowRepeat = false);
@@ -411,4 +429,7 @@ private:
     rclcpp::Time sdkRobotModeTime_;
     std::string sdkRobotModeError_ = "no_response_yet";
     bool lowFrequencyStatusBallSeenOnce_ = false;
+    mutable rclcpp::Clock steadyClock_{RCL_STEADY_TIME};
+    bool useSimTime_ = false;
+    brain_time::HeaderTimeSync headerTimeSync_{};
 };

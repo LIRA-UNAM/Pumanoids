@@ -166,6 +166,13 @@ if(BUILD_TESTING)
   ament_target_dependencies(test_goalkeeper_policies rclcpp)
   target_compile_features(test_goalkeeper_policies PRIVATE cxx_std_17)
   add_test(NAME test_goalkeeper_policies COMMAND test_goalkeeper_policies)
+
+  add_executable(test_header_time_sync test/test_header_time_sync.cpp)
+  target_include_directories(test_header_time_sync PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  ament_target_dependencies(test_header_time_sync rclcpp)
+  target_compile_features(test_header_time_sync PRIVATE cxx_std_17)
+  add_test(NAME test_header_time_sync COMMAND test_header_time_sync)
 endif()
 
 ament_package()

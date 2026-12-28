@@ -280,4 +280,110 @@ inline BallFilterOutput filterGoalkeeperBallDetections(
     return out;
 }
 
+struct MonocularAerialConfig {
+    bool enabled = true;
+    double camPixX = 640.0;
+    double camPixY = 480.0;
+    double camAngleXRad = 1.0821; // ~62 deg
+    double camAngleYRad = 0.8378; // ~48 deg
+    double fxOverride = 0.0;      // optional calibrated fx (px); <=0 derives from camAngleXRad
+    double fyOverride = 0.0;      // optional calibrated fy (px); <=0 derives from camAngleYRad
+    double cameraHeightZ = 1.05;
+    double ballDiameterM = 0.22;
+    double borderMarginPx = 8.0;
+    double minPixelDiameter = 12.0;
+    double minAspectRatio = 0.55;
+    double maxScaleRatioTrigger = 0.66;
+    double minAerialZ = 0.34;
+    double maxAerialZ = 1.65;
+};
+
+struct MonocularAerialResult {
+    bool corrected = false;
+    double correctedRobotX = 0.0;
+    double correctedRobotY = 0.0;
+    double estimatedZ = 0.11;
+    double scaleRatio = 1.0;
+};
+
+// Monocular RGB-only (RoboCup legal, zero depth sensor) aerial ball correction.
+// When a ball is airborne (z > R), ground-plane ray intersection projects it too far
+// away along the camera ray. Comparing apparent pixel diameter against ground range
+// recovers the ray scale factor s = r_size / r_ground and estimates z.
+inline MonocularAerialResult correctMonocularAerialBall(
+    const BoundingBox &bbox,
+    const Point &groundPosToRobot,
+    const MonocularAerialConfig &cfg)
+{
+    MonocularAerialResult out{};
+    out.correctedRobotX = groundPosToRobot.x;
+    out.correctedRobotY = groundPosToRobot.y;
+    const double ballRadius = 0.5 * std::max(0.10, cfg.ballDiameterM);
+    out.estimatedZ = ballRadius;
+
+    if (!cfg.enabled ||
+        !std::isfinite(groundPosToRobot.x) ||
+        !std::isfinite(groundPosToRobot.y) ||
+        groundPosToRobot.x <= 0.15) {
+        return out;
+    }
+
+    const double w = bbox.xmax - bbox.xmin;
+    const double h = bbox.ymax - bbox.ymin;
+    if (!std::isfinite(w) || !std::isfinite(h) || w <= 1.0 || h <= 1.0) {
+        return out;
+    }
+
+    // Require full unclipped ball inside image borders to avoid truncated diameter bias.
+    const double m = std::max(0.0, cfg.borderMarginPx);
+    if (bbox.xmin < m || bbox.ymin < m ||
+        bbox.xmax > cfg.camPixX - m || bbox.ymax > cfg.camPixY - m) {
+        return out;
+    }
+
+    const double pxDiam = 0.5 * (w + h);
+    const double aspect = std::min(w, h) / std::max(w, h);
+    if (pxDiam < cfg.minPixelDiameter || aspect < cfg.minAspectRatio) {
+        return out;
+    }
+
+    const double tanHalfX = std::tan(0.5 * std::clamp(cfg.camAngleXRad, 0.2, 2.5));
+    const double tanHalfY = std::tan(0.5 * std::clamp(cfg.camAngleYRad, 0.2, 2.5));
+    if (tanHalfX <= 1e-4 || tanHalfY <= 1e-4) {
+        return out;
+    }
+    const double fx = cfg.fxOverride > 1.0 ? cfg.fxOverride : (cfg.camPixX / (2.0 * tanHalfX));
+    const double fy = cfg.fyOverride > 1.0 ? cfg.fyOverride : (cfg.camPixY / (2.0 * tanHalfY));
+
+    const double camZ = std::max(0.35, cfg.cameraHeightZ);
+    const double dzGround = std::max(0.15, camZ - ballRadius);
+    const double rGround = std::sqrt(
+        groundPosToRobot.x * groundPosToRobot.x +
+        groundPosToRobot.y * groundPosToRobot.y +
+        dzGround * dzGround);
+    // Anisotropic focal length support (e.g., T1 fx=349.5, fy=467.3 at 640x480)
+    const double rSize = 0.5 * ((fx * cfg.ballDiameterM) / w + (fy * cfg.ballDiameterM) / h);
+    if (!std::isfinite(rGround) || !std::isfinite(rSize) || rGround <= 0.30 || rSize <= 0.20) {
+        return out;
+    }
+
+    const double s = rSize / rGround;
+    out.scaleRatio = s;
+    if (s >= cfg.maxScaleRatioTrigger) {
+        return out;
+    }
+
+    const double zEst = camZ - s * dzGround;
+    if (zEst < cfg.minAerialZ || zEst > cfg.maxAerialZ) {
+        return out;
+    }
+
+    const double safeScale = std::clamp(s, 0.15, 0.95);
+    out.corrected = true;
+    out.correctedRobotX = groundPosToRobot.x * safeScale;
+    out.correctedRobotY = groundPosToRobot.y * safeScale;
+    out.estimatedZ = zEst;
+    return out;
+}
+
 } // namespace goalkeeper

@@ -66,19 +66,27 @@ public:
                            const rclcpp::Time &inputStamp);
     void updateReactionDiagnostics();
     void publishTelemetryIfDue();
+    void onSimClockReset(const rclcpp::Time &now);
 
     // Shared helpers for BT nodes.
     void clearBlockTargetCache();
     double localBallAgeMsec(const rclcpp::Time &now) const;
+    bool isLocalBallFresh(const rclcpp::Time &now) const;
     bool isFieldFilterReady() const;
 
 private:
+    void expireStaleLocalPerception(const rclcpp::Time &now);
+
     Brain *brain_;
     GoalkeeperConfig cfg_{};
     RuntimeState state_{};
 
     mutable std::mutex obsMutex_;
     std::deque<Observation> observations_;
+    ImmBallTracker immTracker_{};
+    int consecutiveBehindFrames_ = 0;
+    bool lastBallAerial_ = false;
+    double lastBallEstimatedZ_ = 0.11;
 
     mutable std::mutex rpcMutex_;
     std::deque<std::pair<std::string, int64_t>> pendingRpcs_;

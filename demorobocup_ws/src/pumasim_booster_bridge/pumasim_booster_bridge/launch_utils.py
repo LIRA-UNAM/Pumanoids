@@ -58,3 +58,18 @@ def load_node_parameters_from_yaml(
             f"Parameter YAML {path} must define '{expected_node_key}.ros__parameters' as a mapping"
         )
     return flatten_ros_parameters(section["ros__parameters"])
+
+
+def simulation_velocity_limits(brain_overlay: str | Path) -> dict[str, float]:
+    """Keep both simulation launch paths aligned with the robot's brain profile."""
+    params = load_node_parameters_from_yaml(brain_overlay)
+    vy = float(params["robot.vy_limit"])
+    wz = float(params["robot.vtheta_limit"])
+    return {
+        "vx_min": float(params["robot.vx_min"]),
+        "vx_max": float(params["robot.vx_limit"]),
+        "vy_min": -vy,
+        "vy_max": vy,
+        "wz_min": -wz,
+        "wz_max": wz,
+    }

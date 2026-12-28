@@ -473,7 +473,7 @@ CamFindBall::CamFindBall(const string &name, const NodeConfig &config, Brain *_b
     _cmdIndex = 0;
     _cmdIntervalMSec = 800;
     _cmdRestartIntervalMSec = 50000;
-    _timeLastCmd = brain->get_clock()->now();
+    _timeLastCmd = brain->monotonicNow();
 }
 
 NodeStatus CamFindBall::tick()
@@ -486,7 +486,7 @@ NodeStatus CamFindBall::tick()
         return NodeStatus::SUCCESS;
     } // 目前全部节点都是返回 Success 的, 返回 failure 会影响后面节点的执行.
 
-    auto curTime = brain->get_clock()->now();
+    auto curTime = brain->monotonicNow();
     auto timeSinceLastCmd = (curTime - _timeLastCmd).nanoseconds() / 1e6;
     if (timeSinceLastCmd < _cmdIntervalMSec)
     {
@@ -502,13 +502,13 @@ NodeStatus CamFindBall::tick()
     }
 
     brain->client->moveHead(_cmdSequence[_cmdIndex][0], _cmdSequence[_cmdIndex][1]);
-    _timeLastCmd = brain->get_clock()->now();
+    _timeLastCmd = brain->monotonicNow();
     return NodeStatus::SUCCESS;
 }
 
 NodeStatus CamScanField::tick()
 {
-    auto sec = brain->get_clock()->now().seconds();
+    auto sec = brain->monotonicNow().seconds();
     auto msec = static_cast<unsigned long long>(sec * 1000);
     double lowPitch, highPitch, leftYaw, rightYaw;
     getInput("low_pitch", lowPitch);
@@ -759,7 +759,7 @@ NodeStatus MoveToFarSetPlaySearchArea::onStart()
         brain->get_parameter("strategy.far_set_play_search.vx_limit").as_double();
     _vyLimit =
         brain->get_parameter("strategy.far_set_play_search.vy_limit").as_double();
-    _startTime = brain->get_clock()->now();
+    _startTime = brain->monotonicNow();
     _arrived = false;
     _moveTimedOut = false;
 
@@ -811,7 +811,7 @@ NodeStatus MoveToFarSetPlaySearchArea::onRunning()
     }
 
     const double elapsedSecs =
-        (brain->get_clock()->now() - _startTime).seconds();
+        (brain->monotonicNow() - _startTime).seconds();
     if (_maxMoveSecs > 0.0 && elapsedSecs >= _maxMoveSecs)
     {
         if (!_moveTimedOut)
@@ -1687,7 +1687,7 @@ NodeStatus StrikerDecide::tick() {
         ballRange, ballYaw, ballX, ballY, kickDir, dir_rb_f, deltaDir,
         visualKickDirectionReady, angleGoodForKick, angleGoodForShoot,
         shootPossible, powerShootPossible));
-    auto now = brain->get_clock()->now();
+    auto now = brain->monotonicNow();
     const double dt = hasLastDeltaDir
         ? brain->msecsSince(timeLastTick)
         : std::numeric_limits<double>::infinity();
@@ -1961,7 +1961,7 @@ NodeStatus Analyze2::tick()
         bool disable = !target.predictionReliable || !target.targetValid || target.targetRobotDist > 2.0;
         if (target.targetValid && target.ballToTargetDist < 1.0) {
             if (!_interceptKickCloseStartValid) {
-                _interceptKickCloseStartTime = brain->get_clock()->now();
+                _interceptKickCloseStartTime = brain->monotonicNow();
                 _interceptKickCloseStartValid = true;
             }
             disable = disable || brain->msecsSince(_interceptKickCloseStartTime) >= 1000.0;
@@ -2109,7 +2109,7 @@ NodeStatus Kick::onStart()
     }
 
     // 初始化 Node
-    _startTime = brain->get_clock()->now();
+    _startTime = brain->monotonicNow();
     const bool goalieV2 = brain->goalkeeper && brain->goalkeeper->isV2GoalkeeperActive();
     const bool enableStabilize = goalieV2
         ? brain->goalkeeper->config().kickDefaultEnableStabilize
@@ -2162,6 +2162,19 @@ NodeStatus Kick::onRunning()
         enableAbort = gcfg.kickDefaultAbortWhenBallMoved;
         MOVE_RANGE_THRESHOLD = gcfg.kickDefaultBallMoveThreshold;
         KICK_RANGE = gcfg.kickDefaultExitRange;
+        // Enforce defensive depth clamp during walking kick so goalkeeper never chases
+        // its own clearance deep into the field leaving the goal empty.
+        if (gcfg.chaseDefensiveClampEnabled) {
+            const double ownGoalX = -brain->config->fieldDimensions.length / 2.0;
+            const double maxRobotX = ownGoalX + gcfg.chaseMaxDepthFromGoalline + 0.15;
+            const double maxBallX = ownGoalX + gcfg.chaseMaxDepthFromGoalline + 0.35;
+            if (brain->data->robotPoseToField.x > maxRobotX ||
+                brain->data->ball.posToField.x > maxBallX) {
+                log("goalkeeper defensive depth clamp exceeded, abort kick");
+                brain->client->setVelocity(0, 0, 0);
+                return NodeStatus::SUCCESS;
+            }
+        }
     }
 
     const double BALL_LOST_THRESHOLD = 1000;  // ms
@@ -2199,7 +2212,7 @@ NodeStatus Kick::onRunning()
         double msecs = getInput<double>("msecs_stablize").value();
         if (brain->msecsSince(_startTime) > msecs) {
             _state = "kick";
-            _startTime = brain->get_clock()->now();
+            _startTime = brain->monotonicNow();
             double angle = brain->data->ball.yawToRobot;
             double speed = getInput<double>("speed_limit").value();
             bool softKickoff = true;
@@ -2262,10 +2275,10 @@ NodeStatus RLVisionKick::onStart()
     const bool goalieKick = goalieMode == "block_kick" ||
         goalieMode == "intercept_kick" ||
         brain->tree->getEntry<bool>("goalie_block_kick_active");
-    _startTime = brain->get_clock()->now();
+    _startTime = brain->monotonicNow();
     _sessionStartTime = _startTime;
     _lastProgressTime = _startTime;
-    _lastHeadCommandTime = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    _lastHeadCommandTime = rclcpp::Time(0, 0, _startTime.get_clock_type());
     _headCommandSent = false;
     _isDecelerating = false;
     _visionKickStarted = false;
@@ -2370,7 +2383,7 @@ NodeStatus RLVisionKick::onRunning()
                     return NodeStatus::SUCCESS;
                 }
                 brain->client->RLVisionKick(true);
-                _headScanStartTime = brain->get_clock()->now();
+                _headScanStartTime = brain->monotonicNow();
                 _visionKickStarted = true;
             }
         }
@@ -2388,7 +2401,7 @@ NodeStatus RLVisionKick::onRunning()
             brain->msecsSince(_lastHeadCommandTime) >= kVisionKickHeadCommandIntervalMs;
         if (commandDue) {
             brain->client->moveHead(targetPitch, 0.0);
-            _lastHeadCommandTime = brain->get_clock()->now();
+            _lastHeadCommandTime = brain->monotonicNow();
             _headCommandSent = true;
         }
     }
@@ -2444,7 +2457,7 @@ NodeStatus RLVisionKick::onRunning()
         _progressBallRange = ballRange;
         _progressBallField = ballField;
         _progressKickDir = brain->data->kickDir;
-        _lastProgressTime = brain->get_clock()->now();
+        _lastProgressTime = brain->monotonicNow();
     } else if (_progressBaselineValid) {
         const double forwardMove =
             (ballField.x - _progressBallField.x) * std::cos(_progressKickDir) +
@@ -2454,7 +2467,7 @@ NodeStatus RLVisionKick::onRunning()
             _progressBallRange = ballRange;
             _progressBallField = ballField;
             _progressKickDir = brain->data->kickDir;
-            _lastProgressTime = brain->get_clock()->now();
+            _lastProgressTime = brain->monotonicNow();
         }
     }
 
@@ -2500,7 +2513,7 @@ NodeStatus RLVisionKick::onRunning()
         maxExtraRounds = std::clamp(maxExtraRounds, 0, 4);
         if (_extraRoundsUsed < maxExtraRounds && visualKickBallUsable(brain, goalieKick)) {
             ++_extraRoundsUsed;
-            _startTime = brain->get_clock()->now();
+            _startTime = brain->monotonicNow();
             return NodeStatus::RUNNING;
         }
         return beginExit("maximum kick duration reached");
@@ -2528,7 +2541,7 @@ void RLVisionKick::onHalted()
     _isDecelerating = false;
     _visionKickStarted = false;
     _headCommandSent = false;
-    _lastHeadCommandTime = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    _lastHeadCommandTime = rclcpp::Time(0, 0, _startTime.get_clock_type());
     _pendingRobocupWalk = false;
     _pendingExitReason.clear();
 }
@@ -2536,13 +2549,14 @@ void RLVisionKick::onHalted()
 bool RLVisionKick::isMinIntervalSatisfied(double minIntervalMsec)
 {
     if (_lastExitTime.nanoseconds() == 0) return true;
-    const auto now = rclcpp::Clock(RCL_ROS_TIME).now();
-    return (now - _lastExitTime).nanoseconds() / 1e6 >= minIntervalMsec;
+    const auto now = rclcpp::Clock(_lastExitTime.get_clock_type()).now();
+    const double elapsedMs = (now - _lastExitTime).nanoseconds() / 1e6;
+    return elapsedMs < 0.0 || elapsedMs >= minIntervalMsec;
 }
 
 void RLVisionKick::recordExitTime()
 {
-    _lastExitTime = brain->get_clock()->now();
+    _lastExitTime = brain->monotonicNow();
 }
 
 void RLVisionKick::startDecelerate(double durationMs)
@@ -2552,7 +2566,7 @@ void RLVisionKick::startDecelerate(double durationMs)
     }
 
     _isDecelerating = true;
-    _decelStartTime = brain->get_clock()->now();
+    _decelStartTime = brain->monotonicNow();
     _decelDurationMs = durationMs;
 }
 
@@ -2638,7 +2652,7 @@ NodeStatus Intercept2::tick()
 NodeStatus StandStill::onStart()
 {
     // 初始化 Node
-    _startTime = brain->get_clock()->now();
+    _startTime = brain->monotonicNow();
 
     // 发布运动指令
     brain->client->setVelocity(0, 0, 0);
@@ -2727,7 +2741,7 @@ void RobotFindBall::onHalted()
 NodeStatus CamFastScan::onStart()
 {
     _cmdIndex = 0;
-    _timeLastCmd = brain->get_clock()->now();
+    _timeLastCmd = brain->monotonicNow();
     brain->client->moveHead(_cmdSequence[_cmdIndex][0], _cmdSequence[_cmdIndex][1]);
     return NodeStatus::RUNNING;
 }
@@ -2742,14 +2756,14 @@ NodeStatus CamFastScan::onRunning()
 
     // else
     _cmdIndex++;
-    _timeLastCmd = brain->get_clock()->now();
+    _timeLastCmd = brain->monotonicNow();
     brain->client->moveHead(_cmdSequence[_cmdIndex][0], _cmdSequence[_cmdIndex][1]);
     return NodeStatus::RUNNING;
 }
 
 NodeStatus TurnOnSpot::onStart()
 {
-    _timeStart = brain->get_clock()->now();
+    _timeStart = brain->monotonicNow();
     _lastAngle = brain->data->robotPoseToOdom.theta;
     _cumAngle = 0.0;
 
@@ -2934,7 +2948,7 @@ NodeStatus SelfLocate::tick()
     brain->calibrateOdom(
         res.pose.x, res.pose.y, res.pose.theta, resultPoseIsAtVisionTime);
     brain->tree->setEntry<bool>("odom_calibrated", true);
-    brain->data->lastSuccessfulLocalizeTime = brain->get_clock()->now();
+    brain->data->lastSuccessfulLocalizeTime = brain->monotonicNow();
     prtDebug("定位成功: " + to_string(res.pose.x) + " " + to_string(res.pose.y) + " " + to_string(rad2deg(res.pose.theta)) + " Dur: " + to_string(res.msecs));
 
     return NodeStatus::SUCCESS;
@@ -3036,7 +3050,7 @@ NodeStatus SelfLocateEnterField::tick()
     // 定位成功
     brain->calibrateOdom(res.pose.x, res.pose.y, res.pose.theta, true);
     brain->tree->setEntry<bool>("odom_calibrated", true);
-    brain->data->lastSuccessfulLocalizeTime = brain->get_clock()->now();
+    brain->data->lastSuccessfulLocalizeTime = brain->monotonicNow();
     prtDebug("定位成功: " + to_string(res.pose.x) + " " + to_string(res.pose.y) + " " +  to_string(rad2deg(res.pose.theta)) + " Dur: " + to_string(res.msecs));
 
 
@@ -3117,7 +3131,7 @@ bool SelfLocateLocal::_singlePenalty() {
 
     // else everything is ok, recalibrate with this hypo pose
     brain->calibrateOdom(hypoPose.x, hypoPose.y, hypoPose.theta);
-    brain->data->lastSuccessfulLocalizeTime = brain->get_clock()->now();
+    brain->data->lastSuccessfulLocalizeTime = brain->monotonicNow();
 #ifdef BRAIN_ENABLE_RERUN
     brain->log->log("SelfLocateLocal/SinglePenalty", rerun::TextLog(format("Success. Residual = %.2f", residual)));
 #endif
@@ -3206,7 +3220,7 @@ bool SelfLocateLocal::_doubleX() {
 
     // else everything is ok, recalibrate with this hypo pose
     brain->calibrateOdom(hypoPose.x, hypoPose.y, hypoPose.theta);
-    brain->data->lastSuccessfulLocalizeTime = brain->get_clock()->now();
+    brain->data->lastSuccessfulLocalizeTime = brain->monotonicNow();
 #ifdef BRAIN_ENABLE_RERUN
     brain->log->log("SelfLocateLocal/DoubleX", rerun::TextLog(format("Success. Residual = %.2f", residual)));
 #endif
@@ -3355,7 +3369,7 @@ NodeStatus SelfLocate1P::tick()
     );
 #endif
     brain->calibrateOdom(hypoPose.x, hypoPose.y, hypoPose.theta);
-    brain->data->lastSuccessfulLocalizeTime = brain->get_clock()->now();
+    brain->data->lastSuccessfulLocalizeTime = brain->monotonicNow();
     return NodeStatus::SUCCESS;
 }
 
@@ -3484,7 +3498,7 @@ NodeStatus SelfLocate1M::tick()
     );
 #endif
     brain->calibrateOdom(hypoPose.x, hypoPose.y, hypoPose.theta);
-    brain->data->lastSuccessfulLocalizeTime = brain->get_clock()->now();
+    brain->data->lastSuccessfulLocalizeTime = brain->monotonicNow();
     return NodeStatus::SUCCESS;
 }
 
@@ -3603,7 +3617,7 @@ NodeStatus SelfLocate2X::tick()
     );
 #endif
     brain->calibrateOdom(hypoPose.x, hypoPose.y, hypoPose.theta);
-    brain->data->lastSuccessfulLocalizeTime = brain->get_clock()->now();
+    brain->data->lastSuccessfulLocalizeTime = brain->monotonicNow();
     return NodeStatus::SUCCESS;
 }
 
@@ -3735,7 +3749,7 @@ NodeStatus SelfLocate2T::tick()
     );
 #endif
     brain->calibrateOdom(hypoPose.x, hypoPose.y, hypoPose.theta);
-    brain->data->lastSuccessfulLocalizeTime = brain->get_clock()->now();
+    brain->data->lastSuccessfulLocalizeTime = brain->monotonicNow();
     return NodeStatus::SUCCESS;
 }
 
@@ -3869,7 +3883,7 @@ NodeStatus SelfLocateLT::tick()
     );
 #endif
     brain->calibrateOdom(hypoPose.x, hypoPose.y, hypoPose.theta);
-    brain->data->lastSuccessfulLocalizeTime = brain->get_clock()->now();
+    brain->data->lastSuccessfulLocalizeTime = brain->monotonicNow();
     return NodeStatus::SUCCESS;
 }
 
@@ -4000,7 +4014,7 @@ NodeStatus SelfLocatePT::tick()
     );
 #endif
     brain->calibrateOdom(hypoPose.x, hypoPose.y, hypoPose.theta);
-    brain->data->lastSuccessfulLocalizeTime = brain->get_clock()->now();
+    brain->data->lastSuccessfulLocalizeTime = brain->monotonicNow();
     return NodeStatus::SUCCESS;
 }
 
@@ -4195,7 +4209,7 @@ NodeStatus SelfLocateBorder::tick()
     );
 #endif
     brain->calibrateOdom(hypoPose.x, hypoPose.y, hypoPose.theta);
-    brain->data->lastSuccessfulLocalizeTime = brain->get_clock()->now();
+    brain->data->lastSuccessfulLocalizeTime = brain->monotonicNow();
     return NodeStatus::SUCCESS;
 }
 double SelfLocateLine::lineToLineAvgDist(const FieldLine& a, const FieldLineRef& b, int samples) {
@@ -4428,7 +4442,7 @@ NodeStatus SelfLocateLine::tick()
     );
 #endif
     brain->calibrateOdom(hypoPose.x, hypoPose.y, hypoPose.theta);
-    brain->data->lastSuccessfulLocalizeTime = brain->get_clock()->now();
+    brain->data->lastSuccessfulLocalizeTime = brain->monotonicNow();
     return NodeStatus::SUCCESS;
 }
 
@@ -4762,7 +4776,7 @@ NodeStatus AutoCalibrateVision::onStart()
 
     _res = {};
     _index = -1;
-    _paramChangeTime = brain->get_clock()->now();
+    _paramChangeTime = brain->monotonicNow();
     int steps = 10;
 
     string state = brain->tree->getEntry<string>("calibrate_state"); 
@@ -4905,7 +4919,7 @@ NodeStatus AutoCalibrateVision::onRunning()
 
         // else
         brain->pubCalParamMsg(_res[_index][0], _res[_index][1], _res[_index][2]);
-        _paramChangeTime = brain->get_clock()->now();
+        _paramChangeTime = brain->monotonicNow();
         _subTotal = 0;
         _count = 0;
         return NodeStatus::RUNNING;

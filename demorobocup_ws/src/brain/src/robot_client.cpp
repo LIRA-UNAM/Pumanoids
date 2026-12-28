@@ -296,8 +296,8 @@ int RobotClient::setVelocity(double x, double y, double theta, bool applyMinX, b
 #endif
     // prtWarn(format("path_f size: %d", path_f.size()));
     _vx = x; _vy = y; _vtheta = theta; // remember last command. 可以近似作为当前机器人的速度使用. 
-    _lastCmdTime = brain->get_clock()->now();
-    if (fabs(_vx) > 1e-3 || fabs(_vy) > 1e-3 || fabs(_vtheta) > 1e-3) _lastNonZeroCmdTime = brain->get_clock()->now();
+    _lastCmdTime = brain->monotonicNow();
+    if (fabs(_vx) > 1e-3 || fabs(_vy) > 1e-3 || fabs(_vtheta) > 1e-3) _lastNonZeroCmdTime = brain->monotonicNow();
     if (brain && brain->goalkeeper) {
         brain->goalkeeper->recordVelocityCommand({reqX, reqY, reqTheta}, {x, y, theta});
     }
@@ -336,9 +336,9 @@ bool RobotClient::isStandingStill(double timeBuffer) {
 int RobotClient::moveToPoseOnField(double tx, double ty, double ttheta, double longRangeThreshold, double turnThreshold, double vxLimit, double vyLimit, double vthetaLimit, double xTolerance, double yTolerance, double thetaTolerance, bool avoidObstacle) {
     Pose2D target_f, target_r; // 移动目标在 field 和 robot 坐标系中的 Pose
     static Pose2D target_temp_r; // 用于避障的 temp_target
-    static rclcpp::Time timeEndTempTarget = brain->get_clock()->now(); // 在此时间之前, 执行 temp_target, 而不是真正的 target
+    static rclcpp::Time timeEndTempTarget = brain->monotonicNow(); // 在此时间之前, 执行 temp_target, 而不是真正的 target
 
-    if (brain->get_clock()->now() < timeEndTempTarget) { // 执行用于避障的暂时目标
+    if (brain->monotonicNow() < timeEndTempTarget) { // 执行用于避障的暂时目标
         target_r = target_temp_r;
         vxLimit = 0.4;
         vyLimit = 0.4;
@@ -433,7 +433,7 @@ int RobotClient::moveToPoseOnField(double tx, double ty, double ttheta, double l
 #endif
             target_temp_r.x = 1 * cos(theta1);
             target_temp_r.y = 1 * sin(theta1);
-            timeEndTempTarget = brain->get_clock()->now() + rclcpp::Duration(3.5, 0.0);
+            timeEndTempTarget = brain->monotonicNow() + rclcpp::Duration(3.5, 0.0);
         }
         else if (etc < min(eta, 6000.)) {
             vtheta += 0.2;
@@ -446,7 +446,7 @@ int RobotClient::moveToPoseOnField(double tx, double ty, double ttheta, double l
 int RobotClient::moveToPoseOnField2(double tx, double ty, double ttheta, double longRangeThreshold, double turnThreshold, double vxLimit, double vyLimit, double vthetaLimit, double xTolerance, double yTolerance, double thetaTolerance, bool avoidObstacle) {
     static string mode = "longRange";
     static bool isBacking = false;
-    static rclcpp::Time timeEndAvoid = brain->get_clock()->now();
+    static rclcpp::Time timeEndAvoid = brain->monotonicNow();
     static double avoidDir = 1.0; // 1.0 for turn left, -1.0 for turn right
     const double SAFE_DIST = brain->config->safeDistance;
     const double AVOID_SECS = brain->config->avoidSecs;
@@ -464,7 +464,7 @@ int RobotClient::moveToPoseOnField2(double tx, double ty, double ttheta, double 
     double tarDir = atan2(ty - brain->data->robotPoseToField.y, tx - brain->data->robotPoseToField.x);
     double faceDir = brain->data->robotPoseToField.theta;
     double tarDir_r = toPInPI(tarDir - faceDir); // 目标点相对于当前朝向的角度
-    auto now = brain->get_clock()->now();
+    auto now = brain->monotonicNow();
     if (mode == "longRange") { // 距离较远时, 优先转向目标点走过去, 而不是直接调整位置
         // 不避障时
         if (fabs(tarDir_r) > turnThreshold) { // 转向目标方向

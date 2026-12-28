@@ -120,9 +120,15 @@ struct GoalkeeperConfig {
     double perceptionCloseBallHoldMsec = 350.0;
     double perceptionBehindBallRecoveryRange = 1.20;
     double perceptionBehindBallHoldMsec = 600.0;
+    int perceptionBehindBallMinConsecutive = 2;
+    bool perceptionMonocularAerialCorrectionEnabled = true;
+    double perceptionBallDiameterM = 0.22;
+    double perceptionCameraFx = 0.0;
+    double perceptionCameraFy = 0.0;
 
     // Trajectory prediction
     bool predictionEnabled = true;
+    std::string predictionFilterType = "imm_ekf"; // "imm_ekf" | "wls"
     bool predictionRequireLocalization = true;
     double predictionHistoryMsec = 600.0;
     int predictionMaxSamples = 20;
@@ -141,7 +147,12 @@ struct GoalkeeperConfig {
     bool predictionRejectOutsideField = true;
     double predictionMinBallConfidence = 50.0;
     double predictionRecencyWeight = 2.0;
-    double predictionDeceleration = 0.40;
+    double predictionDeceleration = 0.50;
+    double predictionImmRollAccelNoise = 0.65;
+    double predictionImmManeuverAccelNoise = 12.0;
+    double predictionImmMeasNoiseBase = 0.05;
+    double predictionImmMeasNoisePerMeter = 0.025;
+    double predictionImmMaxInterceptStd = 1.10;
     double predictionStepIntervalMsec = 50.0;
     int predictionStepCount = 60;
     double predictionGoalMargin = 0.15;
@@ -214,6 +225,13 @@ struct GoalkeeperConfig {
         predictionDeceleration = std::clamp(predictionDeceleration, 0.0, 5.0);
         predictionMinTimeToBlock = std::clamp(predictionMinTimeToBlock, 0.01, 5.0);
         predictionMaxTimeToBlock = std::clamp(predictionMaxTimeToBlock, predictionMinTimeToBlock + 0.05, 10.0);
+        predictionImmRollAccelNoise = std::clamp(predictionImmRollAccelNoise, 0.05, 5.0);
+        predictionImmManeuverAccelNoise = std::clamp(predictionImmManeuverAccelNoise, predictionImmRollAccelNoise + 0.2, 25.0);
+        predictionImmMeasNoiseBase = std::clamp(predictionImmMeasNoiseBase, 0.01, 0.50);
+        predictionImmMeasNoisePerMeter = std::clamp(predictionImmMeasNoisePerMeter, 0.0, 0.20);
+        predictionImmMaxInterceptStd = std::clamp(predictionImmMaxInterceptStd, 0.15, 3.0);
+        perceptionBehindBallMinConsecutive = std::clamp(perceptionBehindBallMinConsecutive, 1, 5);
+        perceptionBallDiameterM = std::clamp(perceptionBallDiameterM, 0.12, 0.30);
 
         interceptRobotSpeedMin = std::clamp(interceptRobotSpeedMin, 0.1, 2.5);
         interceptRobotSpeedMax = std::clamp(interceptRobotSpeedMax, interceptRobotSpeedMin, 3.0);

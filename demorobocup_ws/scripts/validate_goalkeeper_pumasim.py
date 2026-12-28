@@ -26,8 +26,8 @@ from std_msgs.msg import String
 from game_controller_interface.msg import GameControlData, RobotInfo, TeamInfo
 from vision_interface.msg import Detections
 
-PUMASIM_DIR = Path("/mnt/d/Repositorios/PumaSim")
-WS_DIR = Path("/mnt/d/Repositorios/Pumanoids/demorobocup_ws")
+WS_DIR = Path(__file__).resolve().parents[1]
+PUMASIM_DIR = Path(os.environ.get("PUMASIM_ROOT", WS_DIR.parent.parent / "PumaSim"))
 
 
 def write_pumasim_config(path: Path, robot_type: str, spawn_xy: tuple[float, float], yaw: float) -> None:

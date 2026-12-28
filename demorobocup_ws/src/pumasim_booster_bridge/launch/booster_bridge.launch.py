@@ -1,9 +1,14 @@
 """Launch one or more Booster protocol bridge nodes over PumaSim generic topics."""
 
+from pathlib import Path
+
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
+from pumasim_booster_bridge.launch_utils import simulation_velocity_limits
 
 
 def _as_bool(value: str, name: str) -> bool:
@@ -33,7 +38,11 @@ def _launch_bridges(context):
     if not robots:
         raise RuntimeError("Launch argument 'robots' must name at least one robot")
 
-    robot_type = LaunchConfiguration("robot_type").perform(context)
+    robot_type = LaunchConfiguration("robot_type").perform(context).strip().lower()
+    limits = {}
+    if robot_type in {"t1", "k1"}:
+        config = Path(get_package_share_directory("pumasim_booster_bridge")) / "config"
+        limits = simulation_velocity_limits(config / f"brain_{robot_type}.yaml")
     layout = LaunchConfiguration("layout").perform(context).strip().lower()
     single_process = _as_bool(
         LaunchConfiguration("single_process").perform(context), "single_process"
@@ -59,6 +68,7 @@ def _launch_bridges(context):
                     {
                         "robot_names_csv": ",".join(robots),
                         "robot_type": robot_type,
+                        **limits,
                         "layout": layout,
                         "relay_rgb": relay_rgb,
                         "relay_depth": relay_depth,
@@ -83,6 +93,7 @@ def _launch_bridges(context):
                     {
                         "robot_name": robot_name,
                         "robot_type": robot_type,
+                        **limits,
                         "booster_namespace": booster_ns,
                         "localization_topic": f"/{robot_name}/ground_truth/localization",
                         "relay_rgb": relay_rgb,

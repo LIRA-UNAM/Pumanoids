@@ -149,9 +149,15 @@ void GoalkeeperManager::declareParameters()
     n->declare_parameter<double>("goalkeeper.perception.close_ball_hold_msec", cfg_.perceptionCloseBallHoldMsec);
     n->declare_parameter<double>("goalkeeper.perception.behind_ball_recovery_range", cfg_.perceptionBehindBallRecoveryRange);
     n->declare_parameter<double>("goalkeeper.perception.behind_ball_hold_msec", cfg_.perceptionBehindBallHoldMsec);
+    n->declare_parameter<int>("goalkeeper.perception.behind_ball_min_consecutive", cfg_.perceptionBehindBallMinConsecutive);
+    n->declare_parameter<bool>("goalkeeper.perception.monocular_aerial_correction_enabled", cfg_.perceptionMonocularAerialCorrectionEnabled);
+    n->declare_parameter<double>("goalkeeper.perception.ball_diameter_m", cfg_.perceptionBallDiameterM);
+    n->declare_parameter<double>("goalkeeper.perception.camera_fx", cfg_.perceptionCameraFx);
+    n->declare_parameter<double>("goalkeeper.perception.camera_fy", cfg_.perceptionCameraFy);
 
     // Prediction
     n->declare_parameter<bool>("goalkeeper.prediction.enabled", cfg_.predictionEnabled);
+    n->declare_parameter<std::string>("goalkeeper.prediction.filter_type", cfg_.predictionFilterType);
     n->declare_parameter<bool>("goalkeeper.prediction.require_localization", cfg_.predictionRequireLocalization);
     n->declare_parameter<double>("goalkeeper.prediction.history_msec", cfg_.predictionHistoryMsec);
     n->declare_parameter<int>("goalkeeper.prediction.max_samples", cfg_.predictionMaxSamples);
@@ -171,6 +177,11 @@ void GoalkeeperManager::declareParameters()
     n->declare_parameter<double>("goalkeeper.prediction.min_ball_confidence", cfg_.predictionMinBallConfidence);
     n->declare_parameter<double>("goalkeeper.prediction.recency_weight", cfg_.predictionRecencyWeight);
     n->declare_parameter<double>("goalkeeper.prediction.deceleration", cfg_.predictionDeceleration);
+    n->declare_parameter<double>("goalkeeper.prediction.imm_roll_accel_noise", cfg_.predictionImmRollAccelNoise);
+    n->declare_parameter<double>("goalkeeper.prediction.imm_maneuver_accel_noise", cfg_.predictionImmManeuverAccelNoise);
+    n->declare_parameter<double>("goalkeeper.prediction.imm_meas_noise_base", cfg_.predictionImmMeasNoiseBase);
+    n->declare_parameter<double>("goalkeeper.prediction.imm_meas_noise_per_meter", cfg_.predictionImmMeasNoisePerMeter);
+    n->declare_parameter<double>("goalkeeper.prediction.imm_max_intercept_std", cfg_.predictionImmMaxInterceptStd);
     n->declare_parameter<double>("goalkeeper.prediction.step_interval_msec", cfg_.predictionStepIntervalMsec);
     n->declare_parameter<int>("goalkeeper.prediction.step_count", cfg_.predictionStepCount);
     n->declare_parameter<double>("goalkeeper.prediction.goal_margin", cfg_.predictionGoalMargin);
@@ -328,8 +339,14 @@ void GoalkeeperManager::refreshConfig()
     n->get_parameter("goalkeeper.perception.close_ball_hold_msec", cfg_.perceptionCloseBallHoldMsec);
     n->get_parameter("goalkeeper.perception.behind_ball_recovery_range", cfg_.perceptionBehindBallRecoveryRange);
     n->get_parameter("goalkeeper.perception.behind_ball_hold_msec", cfg_.perceptionBehindBallHoldMsec);
+    n->get_parameter("goalkeeper.perception.behind_ball_min_consecutive", cfg_.perceptionBehindBallMinConsecutive);
+    n->get_parameter("goalkeeper.perception.monocular_aerial_correction_enabled", cfg_.perceptionMonocularAerialCorrectionEnabled);
+    n->get_parameter("goalkeeper.perception.ball_diameter_m", cfg_.perceptionBallDiameterM);
+    n->get_parameter("goalkeeper.perception.camera_fx", cfg_.perceptionCameraFx);
+    n->get_parameter("goalkeeper.perception.camera_fy", cfg_.perceptionCameraFy);
 
     n->get_parameter("goalkeeper.prediction.enabled", cfg_.predictionEnabled);
+    n->get_parameter("goalkeeper.prediction.filter_type", cfg_.predictionFilterType);
     n->get_parameter("goalkeeper.prediction.require_localization", cfg_.predictionRequireLocalization);
     n->get_parameter("goalkeeper.prediction.history_msec", cfg_.predictionHistoryMsec);
     n->get_parameter("goalkeeper.prediction.max_samples", cfg_.predictionMaxSamples);
@@ -349,6 +366,11 @@ void GoalkeeperManager::refreshConfig()
     n->get_parameter("goalkeeper.prediction.min_ball_confidence", cfg_.predictionMinBallConfidence);
     n->get_parameter("goalkeeper.prediction.recency_weight", cfg_.predictionRecencyWeight);
     n->get_parameter("goalkeeper.prediction.deceleration", cfg_.predictionDeceleration);
+    n->get_parameter("goalkeeper.prediction.imm_roll_accel_noise", cfg_.predictionImmRollAccelNoise);
+    n->get_parameter("goalkeeper.prediction.imm_maneuver_accel_noise", cfg_.predictionImmManeuverAccelNoise);
+    n->get_parameter("goalkeeper.prediction.imm_meas_noise_base", cfg_.predictionImmMeasNoiseBase);
+    n->get_parameter("goalkeeper.prediction.imm_meas_noise_per_meter", cfg_.predictionImmMeasNoisePerMeter);
+    n->get_parameter("goalkeeper.prediction.imm_max_intercept_std", cfg_.predictionImmMaxInterceptStd);
     n->get_parameter("goalkeeper.prediction.step_interval_msec", cfg_.predictionStepIntervalMsec);
     n->get_parameter("goalkeeper.prediction.step_count", cfg_.predictionStepCount);
     n->get_parameter("goalkeeper.prediction.goal_margin", cfg_.predictionGoalMargin);
@@ -435,19 +457,30 @@ void GoalkeeperManager::updateOdomVelocity(const Pose2D &odomPose, const rclcpp:
     }
 
     const double dtMs = safeMsecDiff(stamp, state_.lastOdomSampleTime);
-    if (!std::isfinite(dtMs) || dtMs <= 1.0) return;
-    if (dtMs > 500.0) {
+    if (!std::isfinite(dtMs) || dtMs < -1.0 || dtMs > 500.0) {
         state_.measuredOdomVel = {};
         state_.measuredOdomSpeed = 0.0;
         state_.lastOdomSample = odomPose;
         state_.lastOdomSampleTime = stamp;
         return;
     }
+    if (dtMs <= 1.0) return;
 
     const double dtSec = dtMs / 1000.0;
     const double dxOdom = odomPose.x - state_.lastOdomSample.x;
     const double dyOdom = odomPose.y - state_.lastOdomSample.y;
     const double dtheta = toPInPI(odomPose.theta - state_.lastOdomSample.theta);
+
+    // Guard against discontinuous pose resets (SelfLocate relocalization or sim reset):
+    // ignore physically impossible velocities (> 3.5 m/s or > 8.0 rad/s) so measuredOdomVel
+    // never spikes and corrupts momentum braking or adaptive reach speed.
+    if (std::hypot(dxOdom, dyOdom) / dtSec > 3.5 || std::abs(dtheta) / dtSec > 8.0) {
+        state_.measuredOdomVel = {};
+        state_.measuredOdomSpeed = 0.0;
+        state_.lastOdomSample = odomPose;
+        state_.lastOdomSampleTime = stamp;
+        return;
+    }
 
     // Rotate odom displacement into robot frame using midpoint heading.
     const double midTheta = state_.lastOdomSample.theta + 0.5 * dtheta;
@@ -567,7 +600,7 @@ void GoalkeeperManager::updateRecoveryAvailability(bool isAvailable)
 void GoalkeeperManager::recordVelocityCommand(const VelocityCommand &requested,
                                               const VelocityCommand &sent)
 {
-    const auto now = brain_->get_clock()->now();
+    const auto now = brain_->monotonicNow();
     state_.requestedCmd = requested;
     state_.sentCmd = sent;
     state_.lastCmdTime = now;
@@ -603,11 +636,78 @@ double GoalkeeperManager::localBallAgeMsec(const rclcpp::Time &now) const
     return safeMsecDiff(now, brain_->data->ball.timePoint);
 }
 
+bool GoalkeeperManager::isLocalBallFresh(const rclcpp::Time &now) const
+{
+    const double ageMs = localBallAgeMsec(now);
+    return std::isfinite(ageMs) &&
+           ageMs >= -50.0 &&
+           ageMs <= cfg_.perceptionLocalBallMaxAgeMsec;
+}
+
+void GoalkeeperManager::expireStaleLocalPerception(const rclcpp::Time &now)
+{
+    const double localAgeMs = localBallAgeMsec(now);
+    state_.localBallAgeMsec = localAgeMs;
+
+    if (!isLocalBallFresh(now)) {
+        brain_->data->ballDetected = false;
+        brain_->data->ball.boundingBox = {};
+        brain_->tree->setEntry<bool>("ball_location_known", false);
+        brain_->tree->setEntry<bool>("ball_out", false);
+        lastBallAerial_ = false;
+        lastBallEstimatedZ_ = 0.5 * std::max(0.10, cfg_.perceptionBallDiameterM);
+        state_.aerialBallDetected = false;
+        state_.estimatedBallZ = lastBallEstimatedZ_;
+        state_.trackingCentered = false;
+        double lostMsec = 1000.0;
+        brain_->get_parameter("strategy.ball_lost_msecs", lostMsec);
+        brain_->data->lose_ball = std::isfinite(localAgeMs) && localAgeMs > lostMsec;
+    }
+
+    // Expire rawBall visibility and rear-recovery hold independently using rawBall.timePoint.
+    const double rawAgeMs = safeMsecDiff(now, state_.rawBall.timePoint);
+    if (!std::isfinite(rawAgeMs) || rawAgeMs < -50.0 ||
+        rawAgeMs > cfg_.perceptionLocalBallMaxAgeMsec) {
+        state_.rawBall.currentlySeen = false;
+        consecutiveBehindFrames_ = 0;
+    }
+    if (!std::isfinite(rawAgeMs) || rawAgeMs < -50.0 ||
+        rawAgeMs > cfg_.perceptionBehindBallHoldMsec) {
+        state_.rawBall.behind = false;
+    }
+}
+
 bool GoalkeeperManager::processBallDetections(const std::vector<GameObject> &ballObjs)
 {
     if (!isV2GoalkeeperActive()) return false;
 
-    const auto now = brain_->get_clock()->now();
+    const auto now = brain_->monotonicNow();
+    rclcpp::Time latestLocalObsTime = brain_->data->ball.timePoint;
+    if (state_.rawBall.timePoint.nanoseconds() > 0 &&
+        (latestLocalObsTime.nanoseconds() <= 0 ||
+         (state_.rawBall.timePoint.get_clock_type() == latestLocalObsTime.get_clock_type() &&
+          state_.rawBall.timePoint > latestLocalObsTime))) {
+        latestLocalObsTime = state_.rawBall.timePoint;
+    }
+
+    // Respect goalkeeper's own freshness and ordering contract: reject invalid,
+    // expired (> perceptionLocalBallMaxAgeMsec), or out-of-order ball detections
+    // before they can refresh ball_location_known, rawBall, or the trajectory filter.
+    std::vector<GameObject> freshBallObjs;
+    freshBallObjs.reserve(ballObjs.size());
+    for (const auto &obj : ballObjs) {
+        if (brain_time::isObservationFreshAndOrdered(
+                obj.timePoint, latestLocalObsTime, now, cfg_.perceptionLocalBallMaxAgeMsec)) {
+            freshBallObjs.push_back(obj);
+        }
+    }
+    if (!ballObjs.empty() && freshBallObjs.empty()) {
+        // Keep an unexpired, newer valid observation intact, but invalidate stale
+        // direct detection, bounding box, and raw visibility once their window lapses.
+        expireStaleLocalPerception(now);
+        return true;
+    }
+
     BallFilterConfig fcfg{};
     fcfg.minConfidence = std::min(brain_->config->ballConfidenceThreshold, cfg_.predictionMinBallConfidence);
     fcfg.frontBallFilterEnabled = cfg_.perceptionFrontBallFilterEnabled;
@@ -627,13 +727,96 @@ bool GoalkeeperManager::processBallDetections(const std::vector<GameObject> &bal
     fcfg.maxBallSpeed = cfg_.predictionMaxSpeed;
     fcfg.jumpMargin = cfg_.predictionMaxSampleJumpMargin;
 
-    const BallFilterOutput filtered = filterGoalkeeperBallDetections(ballObjs, fcfg);
+    // Pre-apply RoboCup-legal monocular RGB aerial correction BEFORE field-boundary
+    // and jump filters so mid-air balls (whose raw ground-plane projection shoots
+    // outside the field) are pulled back onto the field first.
+    std::vector<GameObject> preppedObjs = freshBallObjs;
+    std::vector<bool> aerialFlags(preppedObjs.size(), false);
+    std::vector<double> aerialZ(preppedObjs.size(), 0.5 * std::max(0.10, cfg_.perceptionBallDiameterM));
+    MonocularAerialConfig acfg{};
+    acfg.enabled = cfg_.perceptionMonocularAerialCorrectionEnabled;
+    acfg.camPixX = brain_->config->camPixX;
+    acfg.camPixY = brain_->config->camPixY;
+    acfg.camAngleXRad = brain_->config->camAngleX;
+    acfg.camAngleYRad = brain_->config->camAngleY;
+    acfg.fxOverride = cfg_.perceptionCameraFx;
+    acfg.fyOverride = cfg_.perceptionCameraFy;
+    acfg.cameraHeightZ = brain_->config->robotHeight;
+    acfg.ballDiameterM = cfg_.perceptionBallDiameterM;
+    if (brain_->config->robotHeight <= 0.90) {
+        // Shorter K1 camera (0.80 m) has smaller (camZ - R) = 0.69 m, so slight bbox padding
+        // on 4-5 m flat ground shots can otherwise reach s~0.62 -> z~0.36 m. Require stronger
+        // scale contraction (s < 0.54, z >= 0.44 m) so flat ground shots stay aer=0 while true
+        // parabolic lobs (>0.8 m) still trigger monocular aerial correction reliably.
+        acfg.maxScaleRatioTrigger = 0.54;
+        acfg.minAerialZ = 0.44;
+    }
+
+    const double halfWid = brain_->config->fieldDimensions.width / 2.0;
+    for (std::size_t i = 0; i < preppedObjs.size(); ++i) {
+        auto &cand = preppedObjs[i];
+        // Guard against false aerial detections on stadium sideline wall banners (e.g. printed
+        // RoboCup ball logos outside the touchline): never pull an out-of-touchline low-confidence
+        // detection inward onto the field via monocular aerial scaling.
+        const bool likelyWallBanner =
+            fcfg.fieldFilterReady &&
+            std::isfinite(cand.posToField.y) &&
+            std::abs(cand.posToField.y) > halfWid + 0.70;
+        if (likelyWallBanner) {
+            continue;
+        }
+        // If vision_node already produced a 3D monocular aerial ray projection (z > 0.25m),
+        // keep it directly instead of scaling a second time.
+        if (std::isfinite(cand.posToRobot.z) && cand.posToRobot.z > 0.25) {
+            aerialFlags[i] = true;
+            aerialZ[i] = cand.posToRobot.z;
+            brain_->updateFieldPos(cand);
+            cand.pitchToRobot = std::atan2(
+                acfg.cameraHeightZ - cand.posToRobot.z,
+                std::max(0.15, cand.range));
+            continue;
+        }
+        const double aerialConfGate = (brain_->config->robotHeight > 0.90) ? 45.0 : 65.0;
+        if (cand.confidence < aerialConfGate) {
+            continue;
+        }
+        const MonocularAerialResult aerial = correctMonocularAerialBall(
+            cand.boundingBox, cand.posToRobot, acfg);
+        aerialFlags[i] = aerial.corrected;
+        aerialZ[i] = aerial.estimatedZ;
+        if (aerial.corrected) {
+            cand.posToRobot.x = aerial.correctedRobotX;
+            cand.posToRobot.y = aerial.correctedRobotY;
+            cand.posToRobot.z = aerial.estimatedZ;
+            brain_->updateFieldPos(cand);
+            cand.pitchToRobot = std::atan2(
+                acfg.cameraHeightZ - aerial.estimatedZ,
+                std::max(0.15, cand.range));
+        }
+    }
+
+    const BallFilterOutput filtered = filterGoalkeeperBallDetections(preppedObjs, fcfg);
 
     // Layer 1: Raw ball recovery diagnostics (does not touch data->ball).
+    // Require consecutive behind detections (unless previous ball was already close) so a
+    // single far-range projection outlier cannot abort an active block_shot.
     if (filtered.rawBestIndex >= 0) {
-        const auto &raw = ballObjs[filtered.rawBestIndex];
+        const auto &raw = preppedObjs[filtered.rawBestIndex];
+        if (filtered.rawBehind) {
+            ++consecutiveBehindFrames_;
+        } else {
+            consecutiveBehindFrames_ = 0;
+        }
+        const bool prevWasClose =
+            brain_->tree->getEntry<bool>("ball_location_known") &&
+            std::isfinite(brain_->data->ball.range) &&
+            brain_->data->ball.range <= 1.0;
+        const bool confirmedBehind =
+            filtered.rawBehind &&
+            (consecutiveBehindFrames_ >= cfg_.perceptionBehindBallMinConsecutive || prevWasClose);
+
         state_.rawBall.currentlySeen = true;
-        state_.rawBall.behind = filtered.rawBehind;
+        state_.rawBall.behind = confirmedBehind;
         state_.rawBall.range = raw.range;
         state_.rawBall.yaw = raw.yawToRobot;
         state_.rawBall.robotX = raw.posToRobot.x;
@@ -641,6 +824,7 @@ bool GoalkeeperManager::processBallDetections(const std::vector<GameObject> &bal
         state_.rawBall.confidence = raw.confidence;
         state_.rawBall.timePoint = raw.timePoint.nanoseconds() > 0 ? raw.timePoint : now;
     } else {
+        consecutiveBehindFrames_ = 0;
         state_.rawBall.currentlySeen = false;
     }
 
@@ -669,15 +853,27 @@ bool GoalkeeperManager::processBallDetections(const std::vector<GameObject> &bal
         state_.rejections.lastLocalJumpY = filtered.lastRejectedPoint.y;
     }
 
-    // Layer 2: Accepted frontal ball
+    // Layer 2: Accepted frontal ball (already aerial-corrected above)
     if (filtered.acceptedBestIndex >= 0) {
+        const std::size_t idx = static_cast<std::size_t>(filtered.acceptedBestIndex);
+        GameObject accepted = preppedObjs[idx];
+        lastBallAerial_ = aerialFlags[idx];
+        lastBallEstimatedZ_ = aerialZ[idx];
+        state_.aerialBallDetected = aerialFlags[idx];
+        state_.estimatedBallZ = aerialZ[idx];
+        if (aerialFlags[idx]) {
+            ++state_.aerialCorrectionCount;
+        }
+
         brain_->data->ballDetected = true;
-        brain_->data->ball = ballObjs[filtered.acceptedBestIndex];
+        brain_->data->ball = accepted;
         brain_->tree->setEntry<bool>("ball_location_known", true);
         brain_->updateBallOut();
         recordBallObservation(brain_->data->ball);
         brain_->data->lose_ball = false;
     } else {
+        lastBallAerial_ = false;
+        state_.aerialBallDetected = false;
         brain_->data->ballDetected = false;
         brain_->data->ball.boundingBox = {};
         const double ageMs = safeMsecDiff(now, brain_->data->ball.timePoint);
@@ -716,24 +912,37 @@ void GoalkeeperManager::recordBallObservation(const GameObject &ball)
     }
     if (ball.confidence < cfg_.predictionMinBallConfidence) return;
 
-    const auto now = brain_->get_clock()->now();
-    const rclcpp::Time obsTime =
-        (ball.timePoint.nanoseconds() > 0 && ball.timePoint.get_clock_type() == now.get_clock_type())
-            ? ball.timePoint
-            : now;
+    const auto now = brain_->monotonicNow();
+    if (ball.timePoint.nanoseconds() <= 0 || ball.timePoint.get_clock_type() != now.get_clock_type()) {
+        return;
+    }
+    const rclcpp::Time obsTime = ball.timePoint;
     const double tSec = obsTime.seconds();
     if (!std::isfinite(tSec)) return;
 
     const double detLatency = safeMsecDiff(now, obsTime);
-    if (std::isfinite(detLatency) && detLatency >= 0.0 && detLatency < 2000.0) {
+    if (!std::isfinite(detLatency) || detLatency < -50.0 || detLatency > cfg_.perceptionLocalBallMaxAgeMsec) {
+        return;
+    }
+    if (detLatency >= 0.0 && detLatency < 2000.0) {
         state_.estimatedDetectionLatencyMsec = detLatency;
     }
 
     std::lock_guard<std::mutex> lock(obsMutex_);
+    bool kickImpulseReset = false;
+    Observation kickStartPrev{};
     if (!observations_.empty()) {
         const auto &prev = observations_.back();
         const double dt = tSec - prev.timeSec;
-        if (dt <= 1e-4) return;
+        // Out-of-order or duplicate timestamp: ignore without wiping valid trajectory.
+        // True /clock backward resets are handled explicitly in onSimClockReset().
+        if (dt <= 1e-4) {
+            return;
+        }
+    }
+    if (!observations_.empty()) {
+        const auto &prev = observations_.back();
+        const double dt = tSec - prev.timeSec;
         const double jump = std::hypot(ball.posToField.x - prev.x, ball.posToField.y - prev.y);
         const double allowed = computeAllowedSampleJump(
             dt,
@@ -743,10 +952,52 @@ void GoalkeeperManager::recordBallObservation(const GameObject &ball)
             cfg_.predictionMaxSampleJumpMargin);
         state_.lastSampleJump = jump;
         state_.lastAllowedSampleJump = allowed;
+        const double towardGoalDx = prev.x - ball.posToField.x;
+        const bool groundKickImpulse =
+            !lastBallAerial_ &&
+            observations_.size() >= 3 &&
+            state_.lastPrediction.speed < 0.80 &&
+            towardGoalDx >= 0.20 &&
+            jump >= 0.22 &&
+            (jump / dt) >= 4.4;
+        const bool dropoutReappearanceImpulse =
+            dt >= 0.20 &&
+            dt <= 0.75 &&
+            towardGoalDx >= 1.50 &&
+            std::abs(ball.posToField.y) <= (fd.goalWidth / 2.0 + 0.40) &&
+            (jump / dt) >= 5.0;
         if (dt > 1.0 || (cfg_.predictionContinuityFilterEnabled && jump > allowed)) {
             observations_.clear();
+            immTracker_.reset();
+        } else if (groundKickImpulse || dropoutReappearanceImpulse) {
+            // Reset collapsed/stale EKF covariance on either:
+            // (a) a fast ground kick from rest (>= 4.8 m/s advancing >= 24 cm toward own goal), or
+            // (b) a fast aerial/occluded ball reappearing after a >= 200 ms dropout >= 1.5 m closer
+            //     to own goal (e.g., high lob crossing blue sky above the horizon).
+            // Seeding directly with the (prev, current) pair wins ~150-250 ms of reaction time.
+            kickImpulseReset = true;
+            kickStartPrev = prev;
+            observations_.clear();
+            immTracker_.reset();
         }
     }
+
+    ImmFilterConfig immCfg{};
+    immCfg.deceleration = cfg_.predictionDeceleration;
+    immCfg.rollAccelNoise = cfg_.predictionImmRollAccelNoise;
+    immCfg.maneuverAccelNoise = cfg_.predictionImmManeuverAccelNoise;
+    immCfg.measNoiseBase = cfg_.predictionImmMeasNoiseBase;
+    immCfg.measNoisePerMeter = cfg_.predictionImmMeasNoisePerMeter;
+    immCfg.maxInterceptStd = cfg_.predictionImmMaxInterceptStd;
+    if (kickImpulseReset) {
+        const double prevRange = std::hypot(
+            kickStartPrev.x - brain_->data->robotPoseToField.x,
+            kickStartPrev.y - brain_->data->robotPoseToField.y);
+        immTracker_.update(
+            kickStartPrev.timeSec, kickStartPrev.x, kickStartPrev.y, prevRange, false, immCfg);
+        observations_.push_back(kickStartPrev);
+    }
+    immTracker_.update(tSec, ball.posToField.x, ball.posToField.y, ball.range, lastBallAerial_, immCfg);
 
     observations_.push_back({tSec, ball.posToField.x, ball.posToField.y});
     const double maxHistSec = std::max(0.20, cfg_.predictionHistoryMsec / 1000.0);
@@ -762,14 +1013,8 @@ bool GoalkeeperManager::updateBallMemory()
 {
     if (!isV2GoalkeeperActive()) return false;
 
-    const auto now = brain_->get_clock()->now();
-    const double localAgeMs = localBallAgeMsec(now);
-    state_.localBallAgeMsec = localAgeMs;
-
-    if (!std::isfinite(localAgeMs) || localAgeMs > cfg_.perceptionLocalBallMaxAgeMsec) {
-        brain_->tree->setEntry<bool>("ball_location_known", false);
-        brain_->tree->setEntry<bool>("ball_out", false);
-    }
+    const auto now = brain_->monotonicNow();
+    expireStaleLocalPerception(now);
 
     const bool localKnown = brain_->tree->getEntry<bool>("ball_location_known");
     const bool tmReliable = brain_->tree->getEntry<bool>("tm_ball_pos_reliable");
@@ -827,7 +1072,7 @@ void GoalkeeperManager::updatePrediction()
 {
     if (!isV2GoalkeeperActive()) return;
 
-    const auto now = brain_->get_clock()->now();
+    const auto now = brain_->monotonicNow();
     const auto &fd = brain_->config->fieldDimensions;
     const double blockLineX = computeBlockLineX(fd, cfg_.blockingDistToGoalline);
     state_.blockLineX = blockLineX;
@@ -837,6 +1082,7 @@ void GoalkeeperManager::updatePrediction()
         {
             std::lock_guard<std::mutex> lock(obsMutex_);
             observations_.clear();
+            immTracker_.reset();
         }
         state_.recentObservations.clear();
         state_.lastPrediction = {};
@@ -853,6 +1099,7 @@ void GoalkeeperManager::updatePrediction()
     }
 
     std::vector<Observation> snap;
+    ImmBallTracker immSnap;
     {
         std::lock_guard<std::mutex> lock(obsMutex_);
         const double nowSec = now.seconds();
@@ -860,7 +1107,12 @@ void GoalkeeperManager::updatePrediction()
         while (!observations_.empty() && (nowSec - observations_.front().timeSec) > maxHistSec) {
             observations_.pop_front();
         }
+        if (observations_.empty() && immTracker_.isInitialized() &&
+            (nowSec - immTracker_.lastTimeSec()) > std::max(0.85, maxHistSec)) {
+            immTracker_.reset();
+        }
         snap.assign(observations_.begin(), observations_.end());
+        immSnap = immTracker_;
     }
     state_.recentObservations = snap;
 
@@ -882,7 +1134,26 @@ void GoalkeeperManager::updatePrediction()
     pcfg.minTimeToBlock = cfg_.predictionMinTimeToBlock;
     pcfg.maxTimeToBlock = cfg_.predictionMaxTimeToBlock;
 
-    const PredictionResult pred = predictBallTrajectory(snap, pcfg);
+    const bool useImm = (cfg_.predictionFilterType != "wls");
+    state_.predictionFilterMode = useImm ? "imm_ekf" : "wls";
+    double interceptYStd = 0.0;
+    PredictionResult pred;
+    if (useImm) {
+        ImmFilterConfig immCfg{};
+        immCfg.deceleration = cfg_.predictionDeceleration;
+        immCfg.rollAccelNoise = cfg_.predictionImmRollAccelNoise;
+        immCfg.maneuverAccelNoise = cfg_.predictionImmManeuverAccelNoise;
+        immCfg.measNoiseBase = cfg_.predictionImmMeasNoiseBase;
+        immCfg.measNoisePerMeter = cfg_.predictionImmMeasNoisePerMeter;
+        immCfg.maxInterceptStd = cfg_.predictionImmMaxInterceptStd;
+        pred = immSnap.predictTrajectory(pcfg, immCfg, &interceptYStd);
+        state_.immManeuverProb = immSnap.maneuverProbability();
+        state_.interceptYStd = interceptYStd;
+    } else {
+        pred = predictBallTrajectory(snap, pcfg);
+        state_.immManeuverProb = 0.0;
+        state_.interceptYStd = 0.0;
+    }
     state_.lastPrediction = pred;
 
     double obsAgeSec = std::numeric_limits<double>::infinity();
@@ -918,6 +1189,7 @@ void GoalkeeperManager::updatePrediction()
     state_.ballClearlyBehind =
         state_.rawBall.behind &&
         std::isfinite(rawBallAgeMs) &&
+        rawBallAgeMs >= -50.0 &&
         rawBallAgeMs <= cfg_.perceptionBehindBallHoldMsec &&
         state_.rawBall.range <= cfg_.perceptionBehindBallRecoveryRange;
 
@@ -937,8 +1209,25 @@ void GoalkeeperManager::updatePrediction()
         brain_->data->reliableBallPredict = true;
     } else {
         const double sinceLastThreatMs = safeMsecDiff(now, state_.lastThreatTime);
+        // Immediately drop heldThreat if fresh valid observations show the ball deflected
+        // away from goal or went clearly wide, instead of remaining frozen on stale target.
+        // Ignore transient aerial-to-ground projection spikes (high maneuver prob while airborne)
+        // so an airborne parabola never aborts an active BLOCK_SHOT prematurely.
+        const bool aerialProjectionSpike =
+            (state_.estimatedBallZ > 0.34 || lastBallAerial_) &&
+            state_.immManeuverProb > 0.85;
+        const bool freshContradictsThreat =
+            !aerialProjectionSpike &&
+            pred.valid &&
+            std::isfinite(obsAgeSec) &&
+            obsAgeSec <= 0.18 &&
+            (!pred.movingTowardOwnGoal ||
+             (pred.reason == "outside_goal" &&
+              std::abs(pred.interceptY) > fd.goalWidth / 2.0 + cfg_.predictionGoalMargin + 0.25));
         const bool withinHold = !state_.ballClearlyBehind &&
+                                !freshContradictsThreat &&
                                 std::isfinite(sinceLastThreatMs) &&
+                                sinceLastThreatMs >= -50.0 &&
                                 sinceLastThreatMs <= cfg_.predictionActivationHoldMsec;
         if (withinHold) {
             state_.heldThreat = true;
@@ -958,10 +1247,22 @@ void GoalkeeperManager::updatePrediction()
         }
     }
 
+    // Clear stale threat history after prolonged ball loss so post_block_clearance is never
+    // inherited by an unrelated next play.
+    if (!brain_->tree->getEntry<bool>("ball_location_known") &&
+        std::isfinite(state_.localBallAgeMsec) &&
+        state_.localBallAgeMsec > 1500.0) {
+        state_.lastThreatTime = rclcpp::Time(0, 0, now.get_clock_type());
+    }
+
     const double sinceThreatMs = safeMsecDiff(now, state_.lastThreatTime);
+    const bool ballSlowAfterBlock =
+        !pred.fitComputed || !pred.movingTowardOwnGoal || pred.speed < 0.90;
     state_.postBlockClearance =
         !state_.predictionActiveThreat &&
+        ballSlowAfterBlock &&
         std::isfinite(sinceThreatMs) &&
+        sinceThreatMs >= -50.0 &&
         sinceThreatMs <= cfg_.predictionPostBlockClaimMsec;
 
     // Populate BrainData predicted trajectory for Rerun visualization
@@ -979,7 +1280,7 @@ bool GoalkeeperManager::selectTeammateBall(const std::vector<TeammateBallCandida
 {
     if (!isV2GoalkeeperActive()) return false;
 
-    const auto now = brain_->get_clock()->now();
+    const auto now = brain_->monotonicNow();
     state_.aliveTeammateCount = aliveTeammateCount;
     state_.autonomousNoComm = (!commEnabled) || (aliveTeammateCount == 0);
 
@@ -1034,10 +1335,30 @@ bool GoalkeeperManager::selectTeammateBall(const std::vector<TeammateBallCandida
     } else {
         const double sinceLastMs = safeMsecDiff(now, lastTmBallTime_);
         if (!hasTmBallHistory_ || !std::isfinite(sinceLastMs) ||
-            sinceLastMs > cfg_.teamBallMaxObservationAgeMsec) {
+            sinceLastMs < -50.0 || sinceLastMs > cfg_.teamBallMaxObservationAgeMsec) {
             brain_->tree->setEntry<bool>("tm_ball_pos_reliable", false);
             state_.tmBallAgeMsec = std::numeric_limits<double>::infinity();
             state_.tmBallProviderId = 0;
+        }
+    }
+
+    const bool localKnown = brain_->tree->getEntry<bool>("ball_location_known");
+    const bool tmReliable = brain_->tree->getEntry<bool>("tm_ball_pos_reliable");
+    if (!localKnown) {
+        if (tmReliable) {
+            brain_->data->robotBallAngleToField = std::atan2(
+                brain_->data->tmBall.posToField.y - brain_->data->robotPoseToField.y,
+                brain_->data->tmBall.posToField.x - brain_->data->robotPoseToField.x);
+            brain_->tree->setEntry<double>("ball_range", brain_->data->tmBall.range);
+            if (!brain_->data->ballDetected) {
+                state_.activeBallSource = "team";
+            }
+        } else {
+            brain_->data->robotBallAngleToField = 0.0;
+            brain_->tree->setEntry<double>("ball_range", 0.0);
+            if (!brain_->data->ballDetected) {
+                state_.activeBallSource = "none";
+            }
         }
     }
     return true;
@@ -1048,7 +1369,7 @@ void GoalkeeperManager::onDecisionUpdated(Decision decision,
                                           const rclcpp::Time &inputStamp)
 {
     const std::string decStr = decisionToString(decision);
-    const auto now = brain_->get_clock()->now();
+    const auto now = brain_->monotonicNow();
     const bool changed = (decStr != state_.decision);
 
     state_.decision = decStr;
@@ -1082,7 +1403,7 @@ void GoalkeeperManager::updateReactionDiagnostics()
     auto &rx = state_.reaction;
     if (!rx.pending || !rx.hasFirstCommand || !rx.startOdomValid) return;
 
-    const auto now = brain_->get_clock()->now();
+    const auto now = brain_->monotonicNow();
     const auto &cur = brain_->data->robotPoseToOdom;
     const double dx = cur.x - rx.startOdomPose.x;
     const double dy = cur.y - rx.startOdomPose.y;
@@ -1125,16 +1446,58 @@ void GoalkeeperManager::clearBlockTargetCache()
     state_.blockTarget.urgentBlock = false;
     state_.blockTarget.targetSource = "none";
     state_.blockTarget.hasCachedTarget = false;
+    state_.blockTarget.shinOffsetSign = 0.0;
+}
+
+void GoalkeeperManager::onSimClockReset(const rclcpp::Time &now)
+{
+    const rclcpp::Time zeroTime(0, 0, now.get_clock_type());
+    {
+        std::lock_guard<std::mutex> lock(obsMutex_);
+        observations_.clear();
+        immTracker_.reset();
+    }
+    consecutiveBehindFrames_ = 0;
+    lastBallAerial_ = false;
+    lastBallEstimatedZ_ = 0.5 * std::max(0.10, cfg_.perceptionBallDiameterM);
+    state_.recentObservations.clear();
+    state_.lastPrediction = {};
+    state_.currentThreat = false;
+    state_.heldThreat = false;
+    state_.predictionActiveThreat = false;
+    state_.postBlockClearance = false;
+    state_.timeToInterceptSec = std::numeric_limits<double>::infinity();
+    state_.lastThreatTime = zeroTime;
+    state_.interceptTime = zeroTime;
+    state_.rawBall = {};
+    state_.rawBall.timePoint = zeroTime;
+    state_.ballClearlyBehind = false;
+    state_.hasOdomSample = false;
+    state_.lastOdomSampleTime = zeroTime;
+    state_.measuredOdomVel = {};
+    state_.measuredOdomSpeed = 0.0;
+    state_.aliveTeammateCount = 0;
+    state_.autonomousNoComm = true;
+    state_.reaction = {};
+    state_.hasHeadCmd = false;
+    state_.lastHeadCmdTime = zeroTime;
+    state_.scanActive = false;
+    state_.lastScanTickTime = zeroTime;
+    hasTmBallHistory_ = false;
+    lastTmBallTime_ = zeroTime;
+    lastTelemetryPubTime_ = zeroTime;
+    clearBlockTargetCache();
 }
 
 void GoalkeeperManager::publishTelemetryIfDue()
 {
     if (!cfg_.telemetryEnabled || !pubStatus_ || !pubDecision_) return;
 
-    const auto now = brain_->get_clock()->now();
+    const auto now = brain_->monotonicNow();
     const double periodMs = 1000.0 / std::max(1.0, cfg_.telemetryRateHz);
     const double sinceLast = safeMsecDiff(now, lastTelemetryPubTime_);
-    if (lastTelemetryPubTime_.nanoseconds() > 0 && std::isfinite(sinceLast) && sinceLast < periodMs) {
+    if (lastTelemetryPubTime_.nanoseconds() > 0 && std::isfinite(sinceLast) &&
+        sinceLast >= 0.0 && sinceLast < periodMs) {
         return;
     }
     lastTelemetryPubTime_ = now;
@@ -1155,7 +1518,10 @@ void GoalkeeperManager::publishTelemetryIfDue()
     const auto &bt = state_.blockTarget;
 
     nlohmann::json j;
-    j["timestamp_sec"] = now.seconds();
+    // Public telemetry timestamp stays on the node's ROS/sim clock (aligned with
+    // Rerun "time" and /clock in simulation), while internal timers/ages use monotonicNow().
+    j["timestamp_sec"] = brain_->get_clock()->now().seconds();
+    j["monotonic_sec"] = now.seconds();
     j["player_id"] = brain_->config->playerId;
     j["team_id"] = brain_->config->teamId;
     j["player_role"] = brain_->tree->getEntry<std::string>("player_role");
@@ -1215,6 +1581,7 @@ void GoalkeeperManager::publishTelemetryIfDue()
     j["recent_behind_ball"] = state_.recentBehindBall;
     j["ball_clearly_behind"] = state_.ballClearlyBehind;
     j["raw_ball_currently_seen"] = state_.rawBall.currentlySeen;
+    j["raw_ball_age_msec"] = jsonSafeDouble(safeMsecDiff(now, state_.rawBall.timePoint));
     j["raw_ball_behind"] = state_.rawBall.behind;
     j["raw_ball_range"] = jsonSafeDouble(state_.rawBall.range);
     j["raw_ball_robot_x"] = state_.rawBall.robotX;
@@ -1230,6 +1597,12 @@ void GoalkeeperManager::publishTelemetryIfDue()
 
     // Prediction & interception
     j["prediction_enabled"] = cfg_.predictionEnabled;
+    j["prediction_filter_mode"] = state_.predictionFilterMode;
+    j["imm_maneuver_prob"] = state_.immManeuverProb;
+    j["intercept_y_std"] = jsonSafeDouble(state_.interceptYStd);
+    j["aerial_ball_detected"] = state_.aerialBallDetected;
+    j["estimated_ball_z"] = jsonSafeDouble(state_.estimatedBallZ);
+    j["aerial_correction_count"] = state_.aerialCorrectionCount;
     j["prediction_fit_computed"] = pred.fitComputed;
     j["prediction_valid"] = pred.valid;
     j["prediction_reason"] = pred.reason;

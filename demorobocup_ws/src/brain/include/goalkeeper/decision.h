@@ -31,6 +31,7 @@ struct DecisionContext {
 
     bool mayClaimBall = false;
     bool postBlockClearance = false;
+    bool approachingBallPending = false;
     bool requireTeamLead = true;
     bool teamLead = false;
     bool autonomousNoComm = false; // true when no teammates are reachable
@@ -95,6 +96,12 @@ inline DecisionOutput decide(const DecisionContext &ctx)
         return ctx.alignedForKick
             ? DecisionOutput{Decision::Kick, "close_control_kick"}
             : DecisionOutput{Decision::Adjust, "close_control_adjust"};
+    }
+
+    // Avoid rushing out into chase while a newly detected or incoming ball is still
+    // accumulating samples for shot prediction (keeps goalkeeper ready for lateral block).
+    if (ctx.approachingBallPending) {
+        return {Decision::Retreat, "awaiting_shot_confirmation"};
     }
 
     // When communication with all teammates is lost, the goalkeeper stays autonomous

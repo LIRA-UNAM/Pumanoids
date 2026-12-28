@@ -21,7 +21,7 @@ BrainLog::BrainLog(Brain *argBrain) : brain(argBrain), log_tcp("robocup"), log_f
 
     if (enable_log_file)
     {
-        brain->data->timeLastLogSave = brain->get_clock()->now();
+        brain->data->timeLastLogSave = brain->monotonicNow();
         
         auto dir = brain->config->rerunLogLogDir;
         dir = gen_timestamped_filename(dir, format("_P%d_T%d", brain->config->playerId, brain->config->teamId));
@@ -52,6 +52,11 @@ void BrainLog::setTimeSeconds(double seconds)
         log_file.set_time_seconds("time", seconds);
     }
 
+}
+
+void BrainLog::setTimeFromHeader(const std_msgs::msg::Header &header)
+{
+    setTimeSeconds(brain->logTimeSecondsFromHeader(header));
 }
 
 void BrainLog::logStatics()
@@ -164,7 +169,7 @@ void BrainLog::prepare()
 }
 
 void BrainLog::updateLogFilePath() {
-    brain->data->timeLastLogSave = brain->get_clock()->now();
+    brain->data->timeLastLogSave = brain->monotonicNow();
     auto file_name = gen_timestamped_filename(brain->config->rerunLogLogDir, ".rrd");
     auto saveError = log_file.save(file_name);
     if (saveError.is_err()) prtErr("Rerun log save Error: " + saveError.description);
@@ -249,6 +254,10 @@ void BrainLog::setTimeNow()
 }
 
 void BrainLog::setTimeSeconds(double)
+{
+}
+
+void BrainLog::setTimeFromHeader(const std_msgs::msg::Header &)
 {
 }
 

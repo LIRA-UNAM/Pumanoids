@@ -24,9 +24,9 @@ int main(int argc, char **argv)
     // 单独开一个线程执行 brain.tick
     thread t([&brain]() {
         while (rclcpp::ok()) {
-            auto start_time = brain->get_clock()->now();
+            auto start_time = brain->monotonicNow();
             brain->tick();
-            auto end_time = brain->get_clock()->now();
+            auto end_time = brain->monotonicNow();
             auto duration = (end_time - start_time).nanoseconds() / 1000000.0; // 转换为毫秒
 #ifdef BRAIN_ENABLE_RERUN
             brain->log->setTimeNow();

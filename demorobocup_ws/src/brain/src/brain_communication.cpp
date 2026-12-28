@@ -231,7 +231,7 @@ void BrainCommunication::broadcastTeamCommunication()
         {
             std::lock_guard<std::mutex> lock(brain->data->tmCommMutex);
             brain->data->sendId = msg.communicationId;
-            brain->data->sendTime = brain->get_clock()->now();
+            brain->data->sendTime = brain->monotonicNow();
         }
         this_thread::sleep_for(chrono::milliseconds(TEAM_COMMUNICATION_INTERVAL_MS));
     }
@@ -334,7 +334,7 @@ void BrainCommunication::spinTeamCommunicationReceiver()
 
         if (msg.teamId != brain->config->teamId)
             continue;
-        const auto rxNow = brain->get_clock()->now();
+        const auto rxNow = brain->monotonicNow();
         {
             std::lock_guard<std::mutex> lock(brain->data->tmCommMutex);
             brain->data->tmIP = inet_ntoa(addr.sin_addr);

@@ -11,7 +11,10 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-from pumasim_booster_bridge.launch_utils import load_node_parameters_from_yaml
+from pumasim_booster_bridge.launch_utils import (
+    load_node_parameters_from_yaml,
+    simulation_velocity_limits,
+)
 
 
 def _as_bool(value: str, name: str) -> bool:
@@ -223,6 +226,7 @@ def _launch_robot_stack(context):
                     "relay_rgb": relay_rgb,
                     "relay_depth": relay_depth,
                     "relay_camera_info": relay_camera_info,
+                    **simulation_velocity_limits(brain_overlay),
                 }
             ],
         ))
