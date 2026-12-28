@@ -49,6 +49,7 @@
 #include "ball_state_estimator.h"
 #include "goalkeeper/goalkeeper_manager.h"
 #include "robot_path_planner_policy.h"
+#include "open_play_pass_policy.h"
 #include "obstacle_avoidance_logger.h"
 
 
@@ -288,6 +289,10 @@ public:
     bool applyPostRecoveryHeadingRealignCandidate(
         const Pose2D &candidatePose, double residual);
     void notifyFreeKickCompleted();
+    open_play_pass_policy::Decision evaluateOpenPlayPass(
+        double directShotDir,
+        double directGoalAngleSpan);
+    void clearOpenPlayPassState(const char *reason = "inactive");
 
     /**
      * @brief 计算前方角度范围x米内是否有障碍物

@@ -2340,6 +2340,7 @@ NodeStatus CalcKickDir::tick()
         freeKickPlanSnapshot.receiverId > 0;
 
     if (indirectFirstTouchPass) {
+        brain->clearOpenPlayPassState("indirect_freekick");
         nextKickType = "cross";
         color = 0xFF00FFFF;
         nextKickDir = kick_geometry::directionToTarget(
@@ -2352,14 +2353,50 @@ NodeStatus CalcKickDir::tick()
         brain->data->realGameSubState == "CORNER_KICK"
         && brain->data->isFreekickKickingOff
     ) {
+        brain->clearOpenPlayPassState("corner_kick");
         // 我方角球：往中圈方向开, 而不是直接冲向球门。
         nextKickType = "cross";
         color = 0xFF00FFFF;
         nextKickDir = kick_geometry::directionToTarget(
             bPos.x, bPos.y, 0.0, 0.0, shootDir);
     }
+    else if (
+        brain->tree->getEntry<string>("player_role") == "striker" &&
+        brain->data->tmImLead &&
+        !brain->data->isFreekickKickingOff &&
+        !brain->isDefensing()
+    ) {
+        const double goalAngleSpan = kick_geometry::minorArcWidth(thetal, thetar);
+        const auto passDecision = brain->evaluateOpenPlayPass(shootDir, goalAngleSpan);
+        if (passDecision.shouldPass) {
+            nextKickType = "cross";
+            color = 0x00FFFFFF;
+            nextKickDir = passDecision.passDir;
+#ifdef BRAIN_ENABLE_RERUN
+            if (brain->log->shouldLog("open_play_pass_debug", brain->config->rerunLogDebugHz)) {
+                brain->log->setTimeNow();
+                brain->log->log(
+                    "debug/open_play_pass",
+                    rerun::TextLog(format(
+                        "pass -> P%d target=(%.2f,%.2f) dir=%.2f score=%.2f reason=%s",
+                        passDecision.receiverId,
+                        passDecision.target.x,
+                        passDecision.target.y,
+                        passDecision.passDir,
+                        passDecision.score,
+                        passDecision.reason)));
+            }
+#endif
+        } else if (goalAngleSpan < crossThreshold && bPos.x > fd.circleRadius) {
+            nextKickType = "cross";
+            color = 0xFF00FFFF;
+            nextKickDir = kick_geometry::directionToTarget(
+                bPos.x, bPos.y, goalLineX - fd.penaltyDist / 2.0, 0.0, shootDir);
+        }
+    }
     else if (kick_geometry::minorArcWidth(thetal, thetar) < crossThreshold &&
              bPos.x > fd.circleRadius) {
+        brain->clearOpenPlayPassState("narrow_angle_cross");
         nextKickType = "cross";
         color = 0xFF00FFFF;
         nextKickDir = kick_geometry::directionToTarget(
@@ -2371,6 +2408,7 @@ NodeStatus CalcKickDir::tick()
         && !brain->data->isDirectShoot
         && (bPos.x < fd.length/2.0 - fd.goalAreaWidth && bPos.x > -fd.length/2.0 + fd.penaltyAreaWidth)
     ) {
+        brain->clearOpenPlayPassState("indirect_set_play");
         // 在开球时, 决策要不要传中
         nextKickType = "cross";
         color = 0xFF00FFFF;
@@ -2379,10 +2417,14 @@ NodeStatus CalcKickDir::tick()
             bPos.x, bPos.y, goalLineX, fd.width);
     }
     else if (brain->isDefensing()) {
+        brain->clearOpenPlayPassState("defensing");
         nextKickType = "block";
         color = 0xFFFF00FF;
         nextKickDir = kick_geometry::directionToTarget(
             -fd.length / 2.0, 0.0, bPos.x, bPos.y, shootDir);
+    }
+    else {
+        brain->clearOpenPlayPassState("default_shoot");
     }
 
     brain->data->kickType = nextKickType;
@@ -2551,11 +2593,17 @@ NodeStatus StrikerDecide::tick() {
 
     string newDecision;
     auto color = 0xFFFFFFFF; // for log
+    bool openPlayPassActive = false;
+    {
+        std::lock_guard<std::mutex> cooperationLock(brain->data->cooperationMutex);
+        openPlayPassActive = brain->data->openPlayPass.active;
+    }
     const bool freeKickExecActive = brain->isFreeKickExecutionActive();
     const bool freeKickPlannedActor = brain->isFreeKickPlannedActor();
     const bool fallenInVisualKickZone = brain->hasFallenRobotInVisualKickZone();
     const bool nearBallVisualKick =
         enableAutoVisualKick &&
+        !openPlayPassActive &&
         !fallenInVisualKickZone &&
         freekick_policy::visualKickContextAllowed(
             freeKickExecActive, freeKickPlannedActor, true) &&
@@ -2582,6 +2630,7 @@ NodeStatus StrikerDecide::tick() {
     }
     else if (
         enableAutoVisualKick &&
+        !openPlayPassActive &&
         !fallenInVisualKickZone &&
         freekick_policy::visualKickContextAllowed(
             freeKickExecActive, freeKickPlannedActor,
@@ -2613,7 +2662,7 @@ NodeStatus StrikerDecide::tick() {
     } 
     else if (
         (
-            (angleGoodForKick && !brain->data->isFreekickKickingOff) 
+            (angleGoodForKick && !brain->data->isFreekickKickingOff && brain->data->kickType != "cross")
             || reachedKickDir
         )
         && !avoidKick

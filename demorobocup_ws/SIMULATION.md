@@ -454,6 +454,14 @@ upgrades alongside the modular T1/K1 goalkeeper v2:
     sightings (goalkeepers remain on-spot).
   - `freekick_policy.h` coordinates direct/indirect restart execution, pass
     target selection, timeouts, and `auto_visual_kick` gating.
+  - **Open-play teammate passing (`open_play_pass_policy.h`)**: in open play,
+    when the lead striker's direct shot is blocked by an opponent, when the
+    shooting angle is narrow (wing/corner cut-back), or when an open forward
+    teammate has a clear pass lane and significantly better goal angle,
+    `CalcKickDir` switches to a controlled pass (`kickType = "cross"`, cyan
+    arrow in Rerun, configurable via `strategy.open_play_pass.*`) and
+    `StrikerDecide` aligns to the pass vector before kicking. Close clear shots
+    within `direct_shot_clear_range` still shoot directly at goal.
 - **Fall recovery localization protection (`fall_recovery_policy.h`)**:
   - IMU tilt pre-hold freezes field translation before motor fall recovery
     triggers, post-getup odometry settling waits for a quiet upright window
@@ -474,13 +482,13 @@ From `demorobocup_ws` (in WSL Ubuntu 24.04 with ROS 2 Jazzy, `install/setup.bash
 and PumaSim's Fast DDS SHM profile sourced):
 
 ```bash
-# C++ unit tests (brain: 11/11, vision: 4/4)
+# C++ unit tests (brain: 12/12, vision: 4/4)
 ctest --test-dir build/brain --output-on-failure \
-  -R "test_kick_geometry|test_goalkeeper_policies|test_header_time_sync|robot_obstacle_policy_test|robot_path_planner_policy_test|fallen_robot_avoidance_policy_test|obstacle_avoidance_logger_test|assist_strategy_policy_test|ball_search_policy_test|freekick_policy_test|fall_recovery_policy_test"
+  -R "test_kick_geometry|test_goalkeeper_policies|test_header_time_sync|robot_obstacle_policy_test|robot_path_planner_policy_test|fallen_robot_avoidance_policy_test|obstacle_avoidance_logger_test|assist_strategy_policy_test|ball_search_policy_test|freekick_policy_test|fall_recovery_policy_test|open_play_pass_policy_test"
 ctest --test-dir build/vision --output-on-failure \
   -R "utest_utils|utest_intrin|utest_data_syncer|utest_ball_pose_estimator"
 
-# Live ROS 2 integration tests for Priority 1 & 2 upgrades (5/5)
+# Live ROS 2 integration tests for Priority 1 & 2 upgrades + open-play pass (6/6)
 uv run --no-project --python /usr/bin/python3 scripts/validate_demo_upgrades.py
 
 # Goalkeeper regression suites (T1 v2: 15/15, K1 v2: 15/15, T1 legacy: 9/9)

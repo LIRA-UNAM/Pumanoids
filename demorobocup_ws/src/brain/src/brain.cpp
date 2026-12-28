@@ -559,6 +559,23 @@ Brain::Brain() : rclcpp::Node("brain_node")
     declare_parameter<double>("strategy.search.vtheta_limit", 1.0);
     declare_parameter<double>("strategy.search.arrival_tolerance", 0.65);
     declare_parameter<double>("strategy.freekick.execution_timeout_ms", 10000.0);
+    declare_parameter<bool>("strategy.open_play_pass.enable", true);
+    declare_parameter<double>("strategy.open_play_pass.min_distance", 1.6);
+    declare_parameter<double>("strategy.open_play_pass.max_distance", 6.0);
+    declare_parameter<double>("strategy.open_play_pass.min_forward_gain", 0.4);
+    declare_parameter<double>("strategy.open_play_pass.shot_block_corridor_width", 0.65);
+    declare_parameter<double>("strategy.open_play_pass.shot_block_max_distance", 4.5);
+    declare_parameter<double>("strategy.open_play_pass.min_pass_lane_clearance", 0.65);
+    declare_parameter<double>("strategy.open_play_pass.min_receiver_opponent_clearance", 0.75);
+    declare_parameter<double>("strategy.open_play_pass.direct_shot_clear_range", 3.2);
+    declare_parameter<double>("strategy.open_play_pass.bad_angle_threshold_rad", 0.35);
+    declare_parameter<double>("strategy.open_play_pass.min_angle_advantage_rad", 0.12);
+    declare_parameter<double>("strategy.open_play_pass.min_score_threshold", 1.15);
+    declare_parameter<double>("strategy.open_play_pass.lead_distance", 0.35);
+    declare_parameter<double>("strategy.open_play_pass.hold_hysteresis_bonus", 0.35);
+    declare_parameter<double>("strategy.open_play_pass.field_margin", 0.60);
+    declare_parameter<double>("strategy.open_play_pass.max_teammate_age_ms", 2000.0);
+    declare_parameter<double>("strategy.open_play_pass.max_backward_when_blocked", 1.5);
     declare_parameter<bool>("strategy.far_set_play_search.enable", true);
     declare_parameter<double>("strategy.far_set_play_search.trigger_x", 0.0);
     declare_parameter<double>("strategy.far_set_play_search.field_target_x_ratio", 0.25);
@@ -2046,6 +2063,93 @@ void Brain::notifyFreeKickCompleted()
             plan.type, plan.phase, plan.kickerId, plan.receiverId) == config->playerId) {
         plan.phase = freekick_policy::kickCompleted(plan.type, plan.phase);
     }
+}
+
+void Brain::clearOpenPlayPassState(const char *reason)
+{
+    std::lock_guard<std::mutex> cooperationLock(data->cooperationMutex);
+    data->openPlayPass.active = false;
+    data->openPlayPass.receiverId = 0;
+    data->openPlayPass.score = 0.0;
+    data->openPlayPass.reason = reason != nullptr ? reason : "inactive";
+}
+
+open_play_pass_policy::Decision Brain::evaluateOpenPlayPass(
+    double directShotDir,
+    double directGoalAngleSpan)
+{
+    open_play_pass_policy::Context ctx;
+    ctx.field = {
+        config->fieldDimensions.length,
+        config->fieldDimensions.width,
+        config->fieldDimensions.goalWidth,
+        config->fieldDimensions.penaltyAreaLength,
+    };
+    ctx.config.enabled = get_parameter("strategy.open_play_pass.enable").as_bool();
+    ctx.config.minPassDistance = get_parameter("strategy.open_play_pass.min_distance").as_double();
+    ctx.config.maxPassDistance = get_parameter("strategy.open_play_pass.max_distance").as_double();
+    ctx.config.minForwardGain = get_parameter("strategy.open_play_pass.min_forward_gain").as_double();
+    ctx.config.shotBlockCorridorWidth = get_parameter("strategy.open_play_pass.shot_block_corridor_width").as_double();
+    ctx.config.shotBlockMaxDistance = get_parameter("strategy.open_play_pass.shot_block_max_distance").as_double();
+    ctx.config.minPassLaneClearance = get_parameter("strategy.open_play_pass.min_pass_lane_clearance").as_double();
+    ctx.config.minReceiverOpponentClearance = get_parameter("strategy.open_play_pass.min_receiver_opponent_clearance").as_double();
+    ctx.config.directShotClearRange = get_parameter("strategy.open_play_pass.direct_shot_clear_range").as_double();
+    ctx.config.badAngleThresholdRad = get_parameter("strategy.open_play_pass.bad_angle_threshold_rad").as_double();
+    ctx.config.minAngleAdvantageRad = get_parameter("strategy.open_play_pass.min_angle_advantage_rad").as_double();
+    ctx.config.minScoreThreshold = get_parameter("strategy.open_play_pass.min_score_threshold").as_double();
+    ctx.config.leadDistance = get_parameter("strategy.open_play_pass.lead_distance").as_double();
+    ctx.config.holdHysteresisBonus = get_parameter("strategy.open_play_pass.hold_hysteresis_bonus").as_double();
+    ctx.config.fieldMargin = get_parameter("strategy.open_play_pass.field_margin").as_double();
+    ctx.config.maxTeammateAgeMs = get_parameter("strategy.open_play_pass.max_teammate_age_ms").as_double();
+    ctx.config.maxBackwardWhenBlocked = get_parameter("strategy.open_play_pass.max_backward_when_blocked").as_double();
+
+    ctx.ball = {data->ball.posToField.x, data->ball.posToField.y};
+    ctx.kickerPose = {data->robotPoseToField.x, data->robotPoseToField.y};
+    ctx.kickerId = config->playerId;
+    ctx.directShotDir = directShotDir;
+    ctx.directGoalAngleSpan = directGoalAngleSpan;
+
+    {
+        std::lock_guard<std::mutex> cooperationLock(data->cooperationMutex);
+        ctx.currentReceiverId = data->openPlayPass.active ? data->openPlayPass.receiverId : 0;
+    }
+
+    const auto tmSnap = data->snapshotTeamStatuses();
+    const int numPlayers = std::clamp(config->numOfPlayers, 1, HL_MAX_NUM_PLAYERS);
+    for (int idx = 0; idx < numPlayers; ++idx) {
+        const int playerId = idx + 1;
+        if (playerId == config->playerId) continue;
+        if (data->penalty[idx] != PENALTY_NONE) continue;
+        const auto &tm = tmSnap[idx];
+        if (!tm.isAlive) continue;
+        const double ageMs = monotonicElapsedMs(tm.timeLastCom);
+        ctx.teammates.push_back({
+            playerId,
+            {tm.robotPoseToField.x, tm.robotPoseToField.y},
+            tm.isAlive,
+            tm.role == "striker",
+            ageMs,
+        });
+    }
+
+    for (const auto &robot : data->getRobots()) {
+        if (robot.label == "Opponent" || robot.label == "Person") {
+            ctx.opponents.push_back({robot.posToField.x, robot.posToField.y});
+        }
+    }
+
+    const auto decision = open_play_pass_policy::evaluate(ctx);
+    {
+        std::lock_guard<std::mutex> cooperationLock(data->cooperationMutex);
+        data->openPlayPass.active = decision.shouldPass;
+        data->openPlayPass.receiverId = decision.receiverId;
+        data->openPlayPass.target = {decision.target.x, decision.target.y, 0.0};
+        data->openPlayPass.passDir = decision.passDir;
+        data->openPlayPass.score = decision.score;
+        data->openPlayPass.reason = decision.reason != nullptr ? decision.reason : "unknown";
+        data->openPlayPass.updatedAt = monotonicNow();
+    }
+    return decision;
 }
 
 void Brain::updateMemory()

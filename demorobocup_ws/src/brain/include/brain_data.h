@@ -28,6 +28,17 @@ struct FreeKickPlanState
     rclcpp::Time executionStartedAt{0, 0, RCL_STEADY_TIME};
 };
 
+struct OpenPlayPassState
+{
+    bool active = false;
+    int receiverId = 0;
+    Point target{0.0, 0.0, 0.0};
+    double passDir = 0.0;
+    double score = 0.0;
+    string reason = "inactive";
+    rclcpp::Time updatedAt{0, 0, RCL_STEADY_TIME};
+};
+
 using namespace std;
 
 /**
@@ -230,6 +241,7 @@ public:
     Pose2D tmFormationLeaderPose{};
     double tmFormationKickDir = 0.0;
     FreeKickPlanState freeKickPlan{};
+    OpenPlayPassState openPlayPass{};
 
     // 通讯相关
     int discoveryMsgId = 0;

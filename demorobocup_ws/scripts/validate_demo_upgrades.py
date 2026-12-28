@@ -525,6 +525,56 @@ def run_tilt_prehold_stability() -> tuple[bool, str]:
         node.destroy_node()
 
 
+def run_open_play_teammate_pass_when_blocked() -> tuple[bool, str]:
+    r2 = SimRobot("u_p2", player_id=2, x=0.45, y=0.0, theta=0.0)
+    r3 = SimRobot("u_p3", player_id=3, x=2.6, y=2.4, theta=-0.5)
+    node = UpgradeHarness(team_id=76, robots=[r2, r3])
+    p2 = launch_brain(
+        robot_name=r2.name,
+        team_id=76,
+        player_id=2,
+        role="striker",
+        num_players=3,
+        enable_com=True,
+        extra_params={"strategy.open_play_pass.enable": True},
+    )
+    p3 = launch_brain(
+        robot_name=r3.name,
+        team_id=76,
+        player_id=3,
+        role="striker",
+        num_players=3,
+        enable_com=True,
+    )
+    try:
+        dt = 0.05
+        ball = (1.0, 0.0, 95.0)
+        blocker = {"x": 2.4, "y": 0.0, "fallen": False, "half_width": 0.25}
+        max_theta = -10.0
+        min_y = 10.0
+        for _ in range(110):  # 5.5 s
+            node.publish_world(
+                num_players=3,
+                balls_by_robot={r2.name: [ball], r3.name: [ball]},
+                opponents_by_robot={r2.name: [blocker]},
+            )
+            rclpy.spin_once(node, timeout_sec=0.02)
+            r2.step(dt)
+            max_theta = max(max_theta, r2.theta)
+            min_y = min(min_y, r2.y)
+            time.sleep(dt)
+        # To pass from (1.0, 0.0) toward r3 at (2.6, 2.4) (passDir ~ +0.9 rad),
+        # r2 must orbit to y < 0 and rotate CCW (theta > 0.25 rad) instead of kicking straight at theta ~ 0.
+        passed = r2.cmd_count > 10 and (max_theta >= 0.25 or min_y <= -0.18)
+        return passed, (
+            f"r2_cmds={r2.cmd_count} end=({r2.x:.2f},{r2.y:.2f},th={r2.theta:.2f}) "
+            f"max_theta={max_theta:.2f} min_y={min_y:.2f}"
+        )
+    finally:
+        _stop_procs([p2, p3])
+        node.destroy_node()
+
+
 def main() -> int:
     rclpy.init()
     tests = [
@@ -533,6 +583,7 @@ def main() -> int:
         ("region_ball_search_transit", run_region_ball_search_transit),
         ("multi_striker_formation_slots", run_multi_striker_formation_slots),
         ("tilt_prehold_stability", run_tilt_prehold_stability),
+        ("open_play_teammate_pass_when_blocked", run_open_play_teammate_pass_when_blocked),
     ]
     results: list[tuple[str, bool, str]] = []
     try:

@@ -182,6 +182,7 @@ if(BUILD_TESTING)
     ball_search_policy_test
     freekick_policy_test
     fall_recovery_policy_test
+    open_play_pass_policy_test
   )
     add_executable(${_policy_test} test/${_policy_test}.cpp)
     target_include_directories(${_policy_test} PRIVATE

@@ -24,6 +24,11 @@ brain_node:
         vx_limit: 0.55
         vy_limit: 0.30
         vtheta_limit: 0.95
+      open_play_pass:
+        enable: true
+        min_distance: 1.4
+        max_distance: 4.8
+        lead_distance: 0.25
     obstacle_avoidance:
       self_robot_radius: 0.30
       upright_robot_radius: 0.40
