@@ -211,6 +211,16 @@ void BrainCommunication::broadcastTeamCommunication()
         msg.cmd = brain->data->tmMyCmd;
         {
             std::lock_guard<std::mutex> cooperationLock(brain->data->cooperationMutex);
+            if (brain->data->openPlayPass.lastPasserId > 0)
+            {
+                const double elapsedMs =
+                    brain->monotonicElapsedMs(brain->data->openPlayPass.lastPassReceivedAt);
+                if (std::isfinite(elapsedMs) && elapsedMs >= 0.0 && elapsedMs <= 10000.0)
+                {
+                    msg.lastPasserId = brain->data->openPlayPass.lastPasserId;
+                    msg.passChainCount = brain->data->openPlayPass.passChainCount;
+                }
+            }
             if (brain->data->openPlayPass.active &&
                 brain->data->openPlayPass.receiverId > 0 &&
                 brain->data->tmImLead)
@@ -282,6 +292,7 @@ void BrainCommunication::spinTeamCommunicationReceiver()
         }
         if (len != static_cast<ssize_t>(TEAM_COMMUNICATION_LEGACY_SIZE) &&
             len != static_cast<ssize_t>(sizeof(TeamCommunicationMsg)) &&
+            len != static_cast<ssize_t>(sizeof(TeamCommunicationMsgV3)) &&
             len != static_cast<ssize_t>(sizeof(TeamCommunicationMsgV2)) &&
             len != static_cast<ssize_t>(sizeof(TeamCommunicationMsgInsertedV1)))
             continue;
@@ -316,6 +327,15 @@ void BrainCommunication::spinTeamCommunicationReceiver()
         else if (len == static_cast<ssize_t>(sizeof(TeamCommunicationMsg)) &&
                  validation == VALIDATION_COMMUNICATION)
             std::memcpy(&msg, packet.data(), sizeof(msg));
+        else if (len == static_cast<ssize_t>(sizeof(TeamCommunicationMsgV3)) &&
+                 validation == VALIDATION_COMMUNICATION)
+        {
+            TeamCommunicationMsgV3 v3{};
+            std::memcpy(&v3, packet.data(), sizeof(v3));
+            std::memcpy(&msg, &v3, sizeof(v3));
+            msg.lastPasserId = 0;
+            msg.passChainCount = 0;
+        }
         else if (len == static_cast<ssize_t>(sizeof(TeamCommunicationMsgV2)) &&
                  validation == VALIDATION_COMMUNICATION)
         {
@@ -394,6 +414,9 @@ void BrainCommunication::spinTeamCommunicationReceiver()
         {
             std::lock_guard<std::mutex> lock(brain->data->tmCommMutex);
             TMStatus &tmStatus = brain->data->tmStatus[tmIdx];
+            const Pose2D prevPose = tmStatus.robotPoseToField;
+            const rclcpp::Time prevTime = tmStatus.timeLastCom;
+            const bool hadSample = tmStatus.hasRobotPoseSample;
             tmStatus.role = msg.playerRole == 1 ? "striker" : "goal_keeper";
             tmStatus.isAlive = msg.isAlive;
             tmStatus.ballDetected = msg.ballDetected;
@@ -405,6 +428,27 @@ void BrainCommunication::spinTeamCommunicationReceiver()
             tmStatus.isInVisualKick = msg.isInVisualKick;
             tmStatus.ballPosToField = msg.ballPosToField;
             tmStatus.robotPoseToField = msg.robotPoseToField;
+            if (hadSample && prevTime.nanoseconds() > 0 &&
+                prevTime.get_clock_type() == rxNow.get_clock_type())
+            {
+                const double dtSec = (rxNow - prevTime).seconds();
+                if (dtSec >= 0.02 && dtSec <= 1.5 &&
+                    std::isfinite(prevPose.x) && std::isfinite(prevPose.y) &&
+                    std::isfinite(msg.robotPoseToField.x) && std::isfinite(msg.robotPoseToField.y))
+                {
+                    const double rawVx = std::clamp((msg.robotPoseToField.x - prevPose.x) / dtSec, -2.0, 2.0);
+                    const double rawVy = std::clamp((msg.robotPoseToField.y - prevPose.y) / dtSec, -2.0, 2.0);
+                    constexpr double kAlpha = 0.35;
+                    tmStatus.robotVelXToField = kAlpha * rawVx + (1.0 - kAlpha) * tmStatus.robotVelXToField;
+                    tmStatus.robotVelYToField = kAlpha * rawVy + (1.0 - kAlpha) * tmStatus.robotVelYToField;
+                }
+                else if (dtSec > 1.5)
+                {
+                    tmStatus.robotVelXToField = 0.0;
+                    tmStatus.robotVelYToField = 0.0;
+                }
+            }
+            tmStatus.hasRobotPoseSample = true;
             tmStatus.kickDir = msg.kickDir;
             tmStatus.thetaRb = msg.thetaRb;
             tmStatus.timeLastCom = rxNow;
@@ -417,6 +461,14 @@ void BrainCommunication::spinTeamCommunicationReceiver()
             tmStatus.passReceiverId = msg.passReceiverId;
             tmStatus.passTargetX = msg.passTargetX;
             tmStatus.passTargetY = msg.passTargetY;
+            tmStatus.lastPasserId = msg.lastPasserId;
+            tmStatus.passChainCount = msg.passChainCount;
+            if (msg.isAlive && msg.isLead && msg.passReceiverId == brain->config->playerId)
+            {
+                brain->data->openPlayPass.lastPasserId = msg.playerId;
+                brain->data->openPlayPass.passChainCount = std::min(msg.passChainCount + 1, 10);
+                brain->data->openPlayPass.lastPassReceivedAt = brain->monotonicNow();
+            }
             if (msg.cmdId > brain->data->tmCmdId)
             {
                 brain->data->tmCmdId = msg.cmdId;

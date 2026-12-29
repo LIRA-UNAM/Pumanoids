@@ -423,6 +423,27 @@ int RobotClient::setVelocity(double x, double y, double theta, bool applyMinX, b
         }
     }
 
+    // Smooth acceleration ramp for field-player humanoid stability (bypassed for
+    // explicit zero-stop commands and goalkeeper dive blocks so reactivity is preserved).
+    const bool isExplicitStop = (std::fabs(x) < 1e-4 && std::fabs(y) < 1e-4 && std::fabs(theta) < 1e-4);
+    if (!isExplicitStop && !goalieBlockingShot &&
+        brain->get_parameter("obstacle_avoidance.enable_velocity_ramp").as_bool() &&
+        _lastCmdTime.nanoseconds() > 0 &&
+        _lastCmdTime.get_clock_type() == now.get_clock_type()) {
+        const double dtSec = (now - _lastCmdTime).seconds();
+        if (dtSec > 0.002 && dtSec <= 0.35) {
+            const double maxAx = std::max(0.2, brain->get_parameter("obstacle_avoidance.max_accel_x").as_double());
+            const double maxAy = std::max(0.2, brain->get_parameter("obstacle_avoidance.max_accel_y").as_double());
+            const double maxAth = std::max(0.5, brain->get_parameter("obstacle_avoidance.max_accel_theta").as_double());
+            const auto ramped = robot_path_planner_policy::rampVelocity2D(
+                {_vx, _vy}, {x, y}, maxAx, maxAy, dtSec);
+            x = ramped.x;
+            y = ramped.y;
+            const double maxDth = maxAth * dtSec;
+            theta = _vtheta + std::clamp(theta - _vtheta, -maxDth, maxDth);
+        }
+    }
+
     // 速度指令太小时, 给一个最小速度, 以防止不响应 TODO 转为参数化
     double minx = 0.3, miny = 0.3, mintheta = 0.3;
     if (applyMinX && fabs(x) < minx && fabs(x) > 1e-5)

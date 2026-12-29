@@ -30,6 +30,8 @@ struct TeamCommunicationMsg
     int passReceiverId = 0; // >0 when broadcasting an active open-play pass receiver
     double passTargetX = 0.0;
     double passTargetY = 0.0;
+    int lastPasserId = 0;   // >0 when this player recently received a pass from lastPasserId
+    int passChainCount = 0; // consecutive open-play pass count in current possession chain
 };
 
 constexpr std::size_t TEAM_COMMUNICATION_LEGACY_SIZE =
@@ -41,6 +43,39 @@ constexpr std::size_t TEAM_COMMUNICATION_V2_SIZE =
     offsetof(TeamCommunicationMsg, passReceiverId);
 static_assert(TEAM_COMMUNICATION_V2_SIZE == 124,
               "v2 team packet prefix layout changed");
+
+constexpr std::size_t TEAM_COMMUNICATION_V3_SIZE =
+    offsetof(TeamCommunicationMsg, lastPasserId);
+static_assert(TEAM_COMMUNICATION_V3_SIZE == 144,
+              "v3 team packet prefix layout changed");
+
+struct TeamCommunicationMsgV3
+{
+    int validation = VALIDATION_COMMUNICATION;
+    int communicationId;
+    int teamId;
+    int playerId;
+    int playerRole;
+    bool isAlive;
+    bool isLead;
+    bool ballDetected;
+    bool ballLocationKnown;
+    double ballConfidence;
+    double ballRange;
+    double cost;
+    Point ballPosToField;
+    Pose2D robotPoseToField;
+    double kickDir;
+    double thetaRb;
+    int cmdId;
+    int cmd;
+    bool isInVisualKick;
+    int passReceiverId = 0;
+    double passTargetX = 0.0;
+    double passTargetY = 0.0;
+};
+static_assert(sizeof(TeamCommunicationMsgV3) == 144,
+              "v3 team packet size changed");
 
 struct TeamCommunicationMsgV2
 {

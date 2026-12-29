@@ -1,57 +1,48 @@
 # Estado Actual del Demo (`Pumanoids` + `PumaSim`)
 
-- **Rama `Pumanoids`:** `upgrade_demo_pumasim`
-- **Rama `PumaSim` alineada:** `restructuring_world` (commit `0c37eed`)
-- **Última verificación ejecutada:**
-  - `brain` (`ctest -LE linter`): **12/12 PASS** (`test_kick_geometry`, `test_goalkeeper_policies`, `test_header_time_sync`, `robot_obstacle_policy_test`, `robot_path_planner_policy_test`, `fallen_robot_avoidance_policy_test`, `assist_strategy_policy_test`, `ball_search_policy_test`, `freekick_policy_test`, `fall_recovery_policy_test`, `open_play_pass_policy_test`, `obstacle_avoidance_logger_test`).
-  - `pumasim_booster_bridge` (`pytest`): **9 passed, 8 skipped** (los 8 skipped son pruebas E2E opt-in de larga duración).
-  - Nota transparente de linters heredados (`ament_lint_auto` en `brain`): 5 checks de estilo de archivos legacy de Booster (`flake8`, `lint_cmake`, `pep257`, `uncrustify`, `xmllint` sobre `demo.xml`) siguen fallando en el código base original.
+- **Rama `Pumanoids`:** `upgrade_demo_pumasim` (commit base `db58eb2` + mejoras locales de Fases 1–6 listas para revisión)
+- **Rama `PumaSim` alineada:** `restructuring_world` (commit `0c37eed`, `85/85` pytest PASS)
+- **Documentación detallada:** [TACTICS_PASS_AND_PATH_PLANNING.md](TACTICS_PASS_AND_PATH_PLANNING.md) · [SIMULATION.md](../SIMULATION.md) · [GOALKEEPER.md](../GOALKEEPER.md)
 
 ---
 
-## 1. Qué funciona actualmente
+## 1. Resultados verificados (última ejecución real)
 
-### A. Alineación de campos y lanzamiento con `PumaSim` (`restructuring_world`)
-- **Campos oficiales RoboCup HSL 2026** en `src/brain/include/types.h`:
-  - `FD_KIDSIZE`: `9.0 × 6.0 m`, portería `1.8 × 1.2 m`, área de meta `1.0 × 3.0 m`, área penal `2.0 × 4.0 m`, punto penal `1.5 m`, círculo central `r = 0.75 m`.
-  - `FD_ADULTSIZE`: `14.0 × 9.0 m`, portería `2.6 × 1.8 m`, área de meta `1.0 × 4.0 m`, área penal `3.0 × 6.0 m`, punto penal `2.0 m`, círculo central `r = 1.5 m`.
-  - `FD_ROBOLEAGUE`: `22.0 × 14.0 m`, portería `2.6 × 1.8 m`.
-  - `FieldDimensions::lineCenters()` aplicado en `Locator::init()` (`src/brain/src/locator.cpp`) para corregir el desfase entre bordes exteriores de reglamento y ejes centrales de pintura observados por visión.
-- **Resolución automática de mundo/campo** en `pumasim_booster_bridge/launch_utils.py`, `robocup_demo_robot.launch.py` y `robocup_demo_match.launch.py` a partir de `scenario:=` o `world:=` (`robocup_kid_2026` → `kid_size`, `robocup_msl_2026` → `adult_size`, `robocup_large_2026` → `robo_league`).
-- **FOV calibrado** para K1 (`98.1° × 87.0°` en `brain_k1.yaml`) y T1 (`84.9° × 54.4°` en `brain_t1.yaml`), más sincronización SLERP con `/head_pose_stamped`.
-
-### B. Módulos tácticos y de control activos
-- **Portero `v2` modular (`src/brain/include/goalkeeper/`, `src/brain/src/goalkeeper/`):** posicionamiento por bisectriz, predicción de trayectoria, bloqueo lateral, búsqueda/recuperación, coordinación de equipo con degradación autónoma y telemetría web para T1 y K1.
-- **Formación y asistencia 5v5 (`assist_strategy_policy.h`):** 4 slots dinámicos (`COVER_MID`, `SHADOW_SUPPORT`, `ANCHOR_COVER`, `WIDE_OUTLET`), espaciado mínimo, prioridad de paso y recepción activa cuando el líder señaliza un pase.
-- **Planificador visual de obstáculos RGB (`robot_path_planner_policy.h`):** visibility graph (16 nodos/obstáculo), escape de solapamiento (72 rayos), proyección de footprint de robots de pie y caídos sin depth, y bloqueo de lado con histéresis (`previousSide`).
-- **Pase en juego abierto (`open_play_pass_policy.h`) + coordinación UDP retrocompatible (`team_communication_msg.h`):**
-  - Soporta paquetes legacy (`120 B`), V2 (`128 B`) y extendido con `passReceiverId`, `passTargetX`, `passTargetY`.
-  - `Assist::tick()` mueve al receptor al bolsillo de recepción orientado hacia el balón.
-  - `Brain::notifyOpenPlayPassKicked()` aplica cesión post-pase (`postPassYieldUntil = 2.8 s`, `+6.0` al `tmMyCost`) para transferir el liderazgo al receptor.
-- **Tiros libres indirectos (`freekick_policy.h`), búsqueda (`ball_search_policy.h`), recuperación de caída (`fall_recovery_policy.h`), Rerun throttled, GameController y `MatchSupervisor`.**
-- **Patada visual (`auto_visual_kick`):** desactivada por defecto en `brain_k1.yaml` y `brain_t1.yaml` (`enable_auto_visual_kick: false`) y protegida para pases (`strategy.open_play_pass.allow_visual_kick: false`) hasta validar el nuevo modelo de visión entrenado en `any_Vision` y el control de distancia de `visual_kick`.
+| Suite / Prueba | Resultado | Evidencia medida |
+|---|---|---|
+| `brain` C++ unit tests (`ctest -LE linter`) | **12/12 PASS** (`0.33 s`) | `test_kick_geometry` (incl. exclusión de arco en `THROW_IN`), `test_goalkeeper_policies` (incl. pase de salida vs pérdida de com), `test_header_time_sync`, `robot_obstacle_policy_test`, `robot_path_planner_policy_test` (incl. proyección `0.5 s` + área chica), `fallen_robot_avoidance_policy_test`, `assist_strategy_policy_test`, `ball_search_policy_test`, `freekick_policy_test`, `fall_recovery_policy_test`, `open_play_pass_policy_test` (incl. ocupación de *stance point*), `obstacle_avoidance_logger_test`. |
+| `pumasim_booster_bridge` (`pytest`) | **9 passed, 8 skipped** (`0.69 s`) | Los 8 skipped son E2E opt-in (`PUMASIM_TEST_ROS2=1`). |
+| `PumaSim` (`restructuring_world` `pytest`) | **85/85 PASS** (`11.45 s`) | `test_settings.py`, `test_field_paint.py`, `test_cli.py`. |
+| Regresión Portero `v2` K1 (`robocup_kid_2026`, `mujoco_loc=true`) | **PASS** | `rgb=15`, `det=13`, `ball_det=8`, `cmd_vel=32`, `telemetry=76`, `engine=v2`, `available_skills=[]`. |
+| Regresión Portero `v2` T1 (`robocup_msl_2026`, `mujoco_loc=true`) | **PASS** | `rgb=14`, `det=13`, `ball_det=6`, `cmd_vel=13`, `telemetry=69`, `engine=v2`, `available_skills=[]`. |
+| Validación táctica en vivo **T1** (`validate_tactics_pumasim.py --robot-type t1`, `robocup_msl_2026` 14×9 m) | **8/8 PASS** (`exit 0`) | `S1 KICKOFF`: `0.816 rad` (`[2.37, 2.63]`) · `S2 tiro despejado`: `[6.95, -0.05]` (`aims_into_goal=true`) · `S3 THROW_IN`: `-1.790 rad` (`aims_into_goal=false`) · `S4 pase+jitter`: `7/11`, `[3.55, 2.57]`, **`0` oscilaciones** · `S5 regate`: `-0.725 rad` · `S6 anti ping-pong`: `last_passer_id=2`, `pass_receiver_id=0`, `0` rebotes · `S7 path+cost`: `max_abs_xy=[2.20, 3.95]` dentro de `[7.0, 4.5]`, costo `7.39 vs 2.47` (`blue_2` líder) · `S8 portero GOAL_KICK`: `0.618 rad` con com → `-0.224 rad` sin com (`esperado -0.222 rad`). |
+| Validación táctica en vivo **K1** (`validate_tactics_pumasim.py --robot-type k1`, `robocup_kid_2026` 9×6 m) | **8/8 PASS** | `S1 KICKOFF`: `0.896 rad` (`[1.54, 2.03]`) · `S2 tiro despejado`: `[4.46, -0.03]` (`aims_into_goal=true`) · `S3 THROW_IN`: `-1.719 rad` (`aims_into_goal=false`) · `S4 pase+jitter`: `10/11`, `[2.15, 2.00]`, **`0` oscilaciones** · `S5 regate`: `-0.708 rad` · `S6 anti ping-pong`: `last_passer_id=2`, `pass_receiver_id=0`, `0` rebotes · `S7 path+cost`: `max_abs_xy=[0.97, 2.45]` dentro de `[4.5, 3.0]`, costo `6.90 vs 3.57` (`blue_2` líder) · `S8 portero GOAL_KICK`: `0.613 rad` con com → `-0.166 rad` sin com (`esperado -0.169 rad`). |
+| Visión ONNX real (`Opponent` + `SelfLocate` sin GT MuJoCo) | **BLOCKED (externo)** | Pendiente de terminar entrenamiento del nuevo modelo en `LIRA-UNAM/any_Vision` (`sim_data_det_0126.onnx` devuelve `0.0000` en `Opponent` y sub-puntúa cruces `L/T/X`). |
+| Linters heredados (`ament_lint_auto` en `brain`) | **5 FAIL (legacy)** | `flake8`, `lint_cmake`, `pep257`, `uncrustify` y `xmllint` sobre archivos originales de Booster (`demo.xml`, etc.). |
 
 ---
 
-## 2. Fallos conocidos, brechas y bloqueadores pendientes
+## 2. Qué quedó funcionando en el demo
 
-### A. Bloqueador de visión ONNX (en entrenamiento en `LIRA-UNAM/any_Vision`)
-1. **`sim_data_det_0126.onnx` no detecta robots:** las clases `Person` (2), `Opponent` (7) y `BRMarker` (8) devuelven `0.0000` en todos los frames de `PumaSim` (K1 y T1, `low_poly` y `full`).
-   - *Efecto:* en modo visión real (`enable_vision:=true`), el planificador RGB y el evaluador de pases quedan ciegos a oponentes.
-2. **Baja confianza en cruces `L/T/X` de `PumaSim`:** 60–74% de los cruces salen entre `30–49%` y son descartados por el umbral `50%` en `brain.cpp`.
-   - *Efecto:* `SelfLocate` sin ground truth de MuJoCo falla hasta reemplazar el modelo ONNX.
-3. **`sim_data_seg_0126.onnx` solo tiene 1 clase (`Line`):** falta integrar el modelo de 2 clases (`CircleLine` + `Line`).
+- **Campos oficiales RoboCup HSL 2026 y FOV calibrado:** `FD_KIDSIZE` (`9×6 m`), `FD_ADULTSIZE` (`14×9 m`), `FD_ROBOLEAGUE` (`22×14 m`), `lineCenters()` en `Locator`, resolución automática de mundo por `scenario:=`/`world:=`, FOV K1 (`98.1°×87.0°`) y T1 (`84.9°×54.4°`), SLERP `/head_pose_stamped`.
+- **Balón parado conforme a reglamento HSL 2026 (`freekick_policy.h`):**
+  - `THROW_IN` en flujo `Type::Indirect` (2 toques) + veto geométrico `avoidDirectGoal` + prohibición estricta de apuntar hacia la línea de fondo rival (`c.x <= ball.x` cerca del área rival).
+  - `KICKOFF` con pase corto al compañero o salida controlada fuera del círculo central; limpieza de `isFreekickKickingOff` al salir de `PLAY`.
+  - `CORNER_KICK` dirigido a compañero desmarcado o zona despejada del área rival.
+  - `GOAL_KICK` y salidas controladas del portero con opción de pase a delantero abierto (degradación autónoma al despeje radial sin comunicación o en emergencia).
+- **Pase en juego abierto anti-bucles `{SHOOT, PASS, DRIBBLE}` (`open_play_pass_policy.h`):**
+  - Histéresis Schmitt + retención de `shotBlocked` (`650 ms`), commitment de `1300 ms` en `Adjust`, costo de re-alineación angular, verificación de ocupación del *stance point* detrás del balón (`ball - 0.40 * u`), anti ping-pong (`lastPasserId` + `passChainCount` difundidos en UDP V4 retrocompatible `120 B / 128 B / 144 B / 152 B`), cesión post-pase (`2.8 s`), triggers de presión/defensa/progresión, potencia escalada por distancia y regate lateral evasivo cuando tiro y pases están bloqueados.
+- **Desmarque activo en `Assist` (`assist_strategy_policy.h`):** `SHADOW_SUPPORT` y `WIDE_OUTLET` se desplazan localmente para abrir carriles de pase lejos de rivales, y priorizan el bolsillo de recepción cuando el líder señaliza `passReceiverId`.
+- **Path Planning unificado (`robot_path_planner_policy.h` + `Brain::planRobotPath` + `Brain::calcAvoidDir`):**
+  - Fusiona robots de cámara + compañeros UDP fuera de FOV con proyección dinámica de velocidad (`0.5 s`) y prioridad recíproca (`teammateHasRightOfWay`) + postes + exclusión de área chica propia para jugadores de campo + balón como obstáculo temporal + exclusiones reglamentarias (`FREE_KICK` rival y círculo central en `KICKOFF` rival).
+  - Respeta límites del campo (`FieldBounds` con margen `max(0.35, selfRadius + 0.10)` y veto de banda en `Brain::calcAvoidDir`), proyecta objetivos dentro de obstáculos (`projectBlockedGoal`), pondera por costo cinemático humanoide (`KinematicWeights`), aproxima al *stance point* en `Chase::tick()`, suaviza aceleración con `rampVelocity2D` en `RobotClient::setVelocity()` (con bypass en stop y `block_shot` del portero) y alimenta `updateCostToKick()` con `pathLength`.
+- **Patada visual (`auto_visual_kick`):** desactivada (`enable_auto_visual_kick: false`, `strategy.open_play_pass.allow_visual_kick: false`) hasta validar el nuevo modelo de visión y el control de distancia de `visual_kick`.
 
-### B. Brechas tácticas, reglamentarias y de path planning (plan en curso)
-1. **Saques laterales (`THROW_IN`) — bug reglamentario:** `updateFreeKickPlan()` ignora `THROW_IN`; cerca del área rival cae a `default_shoot` y patea directo al arco (gol inválido según reglamento RoboCup HSL → saque de meta rival).
-2. **Otros balones parados incompletos:** `KICKOFF` no obliga toque corto o salida del círculo central antes de rematar; `CORNER_KICK` patea fijo a `(0, 0)` sin mirar compañeros; `GOAL_KICK` / salida del portero solo despeja recto sin evaluar pase libre.
-3. **Pase en juego abierto y riesgo de bucles:**
-   - Desactivado en zona defensiva (`isDefensing()`), sin trigger de presión lateral cercana (`< 0.9 m`) y sin pase de progresión en medio campo si el receptor tiene defensa lejana en su cono de tiro.
-   - Falta histéresis geométrica en filtros duros (`shotBlocked`, `laneClearance`), compromiso temporal (*dwell time*) durante `Adjust`, costo de re-alineación angular, protección anti ping-pong (`lastPasserId`) y tercera opción de regate lateral (`DRIBBLE`) cuando tiro y pases están bloqueados.
-   - `Assist` no recibe la lista de oponentes para desmarcarse activamente.
-   - Potencia fija en `Kick` para `cross` sin escalar por distancia de pase.
-4. **Brechas en Path Planning (`robot_path_planner_policy.h` + `Brain::planRobotPath`):**
-   - Solo usa robots detectados por cámara; no fusiona compañeros UDP fuera de FOV, ni trata el balón como obstáculo al rodearlo (riesgo de autogol), ni respeta postes, límites del campo o zonas de exclusión reglamentarias.
-   - Si el objetivo cae dentro de un obstáculo devuelve `hasPath = false` en lugar de proyectar al perímetro libre.
-   - Usa distancia euclidiana en vez de tiempo cinemático humanoide y no usa `pathLength` en `updateCostToKick()`.
-5. **Habilidades de `PumaSim` (`restructuring_world`):** falta integrar en `restructuring_world` las skills de patada RL (`visual_kick`) y levantamiento (`getup`) de las ramas de habilidades; el puente responde `SERVER_REFUSED` honestamente mientras no estén publicadas.
+---
+
+## 3. Pendientes reales (bloqueadores externos)
+
+1. **Integrar los modelos entrenados en `LIRA-UNAM/any_Vision`:**
+   - Reemplazar `sim_data_det_0126.onnx` y `sim_data_seg_0126.onnx` (y añadir parser `[1, 300, 6]` / `[1, N, 6+32]` en `vision_node` si se elige YOLO26).
+   - Re-ejecutar `SelfLocateEnterField` y los escenarios de pase/evasión con `enable_vision:=true` y `use_mujoco_localization:=false`.
+2. **Integrar skills de patada RL (`visual_kick`) y levantamiento (`getup`) en `PumaSim` (`restructuring_world`):** actualmente `available_skills: []` en `restructuring_world` (el puente devuelve `SERVER_REFUSED` honestamente y `brain` usa caminata/patada estándar).

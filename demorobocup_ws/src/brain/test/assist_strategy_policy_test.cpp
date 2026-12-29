@@ -224,6 +224,28 @@ void checkTrafficPriorityPolicy()
         "yielding former leader yields to every active slot");
 }
 
+void checkActiveReceiverUnmarking()
+{
+    const policy::Field kid{9.0, 6.0, 2.0, 1.0};
+    const policy::Point ball{0.0, 0.0};
+    const auto nominal = policy::calculateTargets(2, ball, 1, kid);
+    const policy::Point shadowNom = nominal[policy::SHADOW_SUPPORT];
+
+    // Place an opponent directly in the pass lane from ball to SHADOW_SUPPORT
+    const policy::Point blocker{shadowNom.x * 0.65, shadowNom.y * 0.65};
+    const std::vector<policy::Point> opps{blocker};
+    const auto unmarked = policy::calculateTargets(2, ball, 1, kid, opps);
+    const policy::Point shadowNew = unmarked[policy::SHADOW_SUPPORT];
+
+    const double oldLane = policy::passLaneClearanceFromOpponents(ball, shadowNom, opps);
+    const double newLane = policy::passLaneClearanceFromOpponents(ball, shadowNew, opps);
+    require(newLane > oldLane + 0.25,
+            "active unmarking opens a significantly cleaner pass lane");
+    require(policy::norm(shadowNew - unmarked[policy::COVER_MID]) + 1e-6 >=
+                policy::minimumSlotSpacing(kid),
+            "active unmarking preserves minimum spacing between assist slots");
+}
+
 } // namespace
 
 int main()
@@ -237,6 +259,7 @@ int main()
     checkShadowSidePolicy();
     checkYieldTimeoutPolicy();
     checkTrafficPriorityPolicy();
+    checkActiveReceiverUnmarking();
     std::cout << "assist strategy policy tests passed\n";
     return 0;
 }

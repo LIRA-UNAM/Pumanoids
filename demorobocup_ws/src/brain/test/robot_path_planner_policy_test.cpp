@@ -126,6 +126,70 @@ int main()
                escapeAngle, 1.0, 1.0, 2.0, 0.0, 0.70, 0.32) > 0.3,
            "escape path produced a zero or dead-zone command");
 
+    // Phase 4: Goal inside obstacle gets projected onto nearest clear perimeter point
+    policy::PlanOptions projOpts{};
+    projOpts.extraClearance = 0.12;
+    projOpts.projectBlockedGoal = true;
+    const auto projected = policy::planPathWithOptions(
+        {2.0, 0.0}, {{{2.0, 0.0}, 0.65}}, projOpts);
+    expect(projected.hasPath && projected.goalProjected,
+           "goal inside obstacle was not projected to a reachable clear point");
+    expect(policy::distance(projected.projectedGoal, {2.0, 0.0}) >= 0.76,
+           "projected goal remains inside inflated obstacle");
+
+    // Phase 4: Field boundary awareness prevents detouring outside the touchline
+    policy::PlanOptions boundOpts{};
+    boundOpts.extraClearance = 0.10;
+    boundOpts.fieldBounds = {true, 0.0, 2.5, 0.0, 4.5, 3.0, 0.20}; // robot near left touchline y=+2.5 on KidSize (halfWidth=3.0)
+    const auto bounded = policy::planPathWithOptions(
+        {3.0, 0.0}, {{{1.5, 0.0}, 0.55}}, boundOpts);
+    expect(bounded.hasPath && !bounded.direct,
+           "bounded sideline detour failed to find an in-field path");
+    expect(bounded.waypoint.y < 0.0,
+           "bounded sideline detour routed out of bounds instead of inward");
+
+    // Phase 4: Ball as obstacle when approaching stance point behind the ball
+    const policy::Position2D ballInRobot{1.2, 0.0};
+    const policy::Position2D stance = policy::computeApproachStancePoint(ballInRobot, 3.1415926535, 0.45);
+    const auto aroundBall = policy::planPath(stance, {{ballInRobot, 0.32}}, 0.05);
+    expect(aroundBall.hasPath && !aroundBall.direct,
+           "approach behind ball did not route around ball obstacle");
+    expect(std::fabs(aroundBall.waypoint.y) > 0.25,
+           "ball-obstacle wrap-around stayed too close to ball centerline");
+
+    // Phase 4: Humanoid kinematic weights & acceleration ramp limiter
+    policy::PlanOptions kinOpts{};
+    kinOpts.extraClearance = 0.10;
+    kinOpts.kinematics = {true, 1.2, 0.4, 0.4, 0.25};
+    const auto kinPlan = policy::planPathWithOptions(
+        {4.0, 0.0}, {{{2.0, 0.0}, 0.55}}, kinOpts);
+    expect(kinPlan.hasPath && !kinPlan.direct && kinPlan.pathLength > 4.0,
+           "kinematic-weighted planner failed to compute valid detour");
+    const auto ramped = policy::rampVelocity2D({0.0, 0.0}, {1.0, 0.8}, 1.5, 1.0, 0.1);
+    expect(std::fabs(ramped.x - 0.15) < 1e-6 && std::fabs(ramped.y - 0.10) < 1e-6,
+           "velocity acceleration ramp did not enforce per-axis limits");
+
+    // 7. Dynamic teammate projection (0.5 s horizon with bounded shift cap)
+    const auto projNormal = robot_path_planner_policy::projectDynamicObstacle(
+        {1.0, 0.0}, {0.8, -0.4}, 0.6, 0.5, 0.65);
+    expect(std::fabs(projNormal.center.x - 1.4) < 1e-6 &&
+               std::fabs(projNormal.center.y + 0.2) < 1e-6,
+           "dynamic obstacle projection shifted to unexpected center");
+    const auto projCapped = robot_path_planner_policy::projectDynamicObstacle(
+        {0.0, 0.0}, {4.0, 0.0}, 0.6, 0.5, 0.65);
+    expect(std::fabs(projCapped.center.x - 0.65) < 1e-6,
+           "dynamic obstacle projection failed to cap large velocity shift");
+
+    // 8. Own goal area exclusion circles cover own goal box for field players
+    const auto goalAreaObs = robot_path_planner_policy::buildOwnGoalAreaFieldObstacles(
+        9.0, 1.0, 3.0, 0.35);
+    expect(goalAreaObs.size() >= 3,
+           "own goal area exclusion should produce multiple covering circles");
+    for (const auto &c : goalAreaObs) {
+        expect(c.center.x < -3.5 && c.radius >= 0.5,
+               "own goal area exclusion circles should sit inside own goal box");
+    }
+
     std::cout << "robot path planner policy tests passed\n";
     return 0;
 }

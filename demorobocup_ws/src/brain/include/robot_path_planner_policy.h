@@ -28,7 +28,9 @@ struct PathPlan
     bool direct = true;
     bool hasPath = true;
     bool escapingOverlap = false;
+    bool goalProjected = false;
     Position2D waypoint;
+    Position2D projectedGoal;
     double pathLength = 0.0;
     double directLength = 0.0;
     double minimumClearance = std::numeric_limits<double>::infinity();
@@ -36,6 +38,67 @@ struct PathPlan
     double escapeClearanceGain = 0.0;
     double avoidanceSide = 0.0;
     std::size_t overlappingObstacleCount = 0;
+};
+
+// Optional field boundary constraint evaluated in field coordinates by transforming
+// robot-frame candidate waypoints via the robot's pose on the field.
+struct FieldBounds
+{
+    bool enabled = false;
+    double robotX = 0.0;
+    double robotY = 0.0;
+    double robotTheta = 0.0;
+    double halfLength = 7.0;
+    double halfWidth = 4.5;
+    double margin = 0.25;
+
+    bool containsRobotFramePoint(const Position2D &p) const
+    {
+        if (!enabled) return true;
+        const double c = std::cos(robotTheta);
+        const double s = std::sin(robotTheta);
+        const double fx = robotX + c * p.x - s * p.y;
+        const double fy = robotY + s * p.x + c * p.y;
+        const double xLim = std::max(0.5, halfLength - std::max(0.0, margin));
+        const double yLim = std::max(0.5, halfWidth - std::max(0.0, margin));
+        return std::fabs(fx) <= xLim + 1e-6 && std::fabs(fy) <= yLim + 1e-6;
+    }
+};
+
+// Optional humanoid kinematic cost weights (travel time instead of raw Euclidean length).
+struct KinematicWeights
+{
+    bool enabled = false;
+    double vxMax = 1.0;
+    double vyMax = 0.5;
+    double reverseMax = 0.45;
+    double turnPenaltyPerRad = 0.20;
+
+    double effectiveSpeed(double angleRad) const
+    {
+        if (!enabled) return 1.0;
+        const double c = std::cos(angleRad);
+        const double s = std::sin(angleRad);
+        const double xLim = c >= 0.0 ? std::max(0.1, vxMax) : std::max(0.1, reverseMax);
+        const double yLim = std::max(0.1, vyMax);
+        double speed = std::numeric_limits<double>::infinity();
+        if (std::fabs(c) > 1e-6) speed = std::min(speed, xLim / std::fabs(c));
+        if (std::fabs(s) > 1e-6) speed = std::min(speed, yLim / std::fabs(s));
+        return std::isfinite(speed) ? std::max(0.1, speed) : xLim;
+    }
+};
+
+struct PlanOptions
+{
+    double extraClearance = 0.12;
+    double previousSide = 0.0;
+    bool lockPreviousSide = false;
+    double switchPenalty = 0.8;
+    double initialTurnPenalty = 0.25;
+    bool hardLockPreviousSide = false;
+    bool projectBlockedGoal = false;
+    FieldBounds fieldBounds{};
+    KinematicWeights kinematics{};
 };
 
 inline bool finite(const Position2D &p)
@@ -111,18 +174,151 @@ inline double segmentClearance(
     return clearance;
 }
 
-inline PathPlan planPath(
+// Project a goal that lies inside one or more inflated obstacles onto the nearest
+// clearance-positive perimeter point that also respects field bounds.
+inline bool projectGoalOutsideObstacles(
+    const Position2D &goal,
+    const std::vector<CircleObstacle> &obstacles,
+    const FieldBounds &bounds,
+    Position2D &projectedOut)
+{
+    auto isClear = [&](const Position2D &p) {
+        if (!finite(p) || !bounds.containsRobotFramePoint(p)) return false;
+        for (const auto &obs : obstacles) {
+            if (distance(p, obs.center) < obs.radius - 1e-4) return false;
+        }
+        return true;
+    };
+    if (isClear(goal)) {
+        projectedOut = goal;
+        return false;
+    }
+
+    constexpr int kAngleSamples = 36;
+    constexpr double kPi = 3.14159265358979323846;
+    bool found = false;
+    double bestScore = std::numeric_limits<double>::infinity();
+    Position2D best = goal;
+
+    for (const auto &obs : obstacles) {
+        if (distance(goal, obs.center) >= obs.radius + 0.05) continue;
+        const double r = obs.radius + 0.06;
+        for (int i = 0; i < kAngleSamples; ++i) {
+            const double ang = 2.0 * kPi * i / kAngleSamples;
+            const Position2D cand{
+                obs.center.x + r * std::cos(ang),
+                obs.center.y + r * std::sin(ang),
+            };
+            if (!isClear(cand)) continue;
+            // Prefer closest point to original goal, slightly favoring nearer to robot
+            const double score = distance(cand, goal) + 0.15 * distance({}, cand);
+            if (score < bestScore) {
+                bestScore = score;
+                best = cand;
+                found = true;
+            }
+        }
+    }
+    if (found) {
+        projectedOut = best;
+        return true;
+    }
+    projectedOut = goal;
+    return false;
+}
+
+// Compute the approach stance point behind the ball along `kickDir` (in robot or field frame).
+inline Position2D computeApproachStancePoint(
+    const Position2D &ball,
+    double kickDirRad,
+    double stanceBackoff = 0.40)
+{
+    const double back = std::max(0.15, stanceBackoff);
+    return {
+        ball.x - back * std::cos(kickDirRad),
+        ball.y - back * std::sin(kickDirRad),
+    };
+}
+
+// Project a moving circular obstacle forward by `horizonSec` with bounded shift.
+inline CircleObstacle projectDynamicObstacle(
+    const Position2D &center,
+    const Position2D &velocity,
+    double radius,
+    double horizonSec = 0.5,
+    double maxShift = 0.65)
+{
+    if (!finite(center) || !finite(velocity) || !std::isfinite(horizonSec) || horizonSec <= 0.0) {
+        return {center, std::max(0.0, radius)};
+    }
+    Position2D shift = velocity * horizonSec;
+    const double shiftNorm = std::hypot(shift.x, shift.y);
+    const double limit = std::max(0.0, maxShift);
+    if (shiftNorm > limit && shiftNorm > 1e-6) {
+        shift = shift * (limit / shiftNorm);
+    }
+    return {center + shift, std::max(0.0, radius)};
+}
+
+// Approximate own goal area [-L/2, -L/2 + goalAreaLength] x [-goalAreaWidth/2, +goalAreaWidth/2]
+// in field coordinates as a compact set of exclusion circles for field players.
+inline std::vector<CircleObstacle> buildOwnGoalAreaFieldObstacles(
+    double fieldLength,
+    double goalAreaLength,
+    double goalAreaWidth,
+    double selfRadius)
+{
+    std::vector<CircleObstacle> out;
+    if (fieldLength <= 2.0 || goalAreaLength <= 0.25 || goalAreaWidth <= 0.5) {
+        return out;
+    }
+    const double halfLen = fieldLength / 2.0;
+    const double xCenter = -halfLen + goalAreaLength * 0.5;
+    const double baseRadius = std::max(0.25, goalAreaLength * 0.5) + std::max(0.0, selfRadius * 0.6);
+    const double halfSpanY = std::max(0.0, goalAreaWidth * 0.5 - goalAreaLength * 0.35);
+    const int count = std::clamp(static_cast<int>(std::ceil(goalAreaWidth / std::max(0.6, goalAreaLength))), 3, 7);
+    out.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        const double frac = count > 1 ? (2.0 * static_cast<double>(i) / static_cast<double>(count - 1) - 1.0) : 0.0;
+        out.push_back({{xCenter, frac * halfSpanY}, baseRadius});
+    }
+    return out;
+}
+
+// Smooth acceleration / jerk limiter for humanoid stability (anti-fall).
+inline Position2D rampVelocity2D(
+    const Position2D &prevVel,
+    const Position2D &targetVel,
+    double maxAccelX,
+    double maxAccelY,
+    double dtSec)
+{
+    if (!finite(prevVel) || !finite(targetVel) || !std::isfinite(dtSec) || dtSec <= 0.0) {
+        return finite(targetVel) ? targetVel : Position2D{};
+    }
+    const double maxDx = std::max(0.05, maxAccelX) * dtSec;
+    const double maxDy = std::max(0.05, maxAccelY) * dtSec;
+    return {
+        prevVel.x + std::clamp(targetVel.x - prevVel.x, -maxDx, maxDx),
+        prevVel.y + std::clamp(targetVel.y - prevVel.y, -maxDy, maxDy),
+    };
+}
+
+inline PathPlan planPathWithOptions(
     Position2D goal,
     const std::vector<CircleObstacle> &inputObstacles,
-    double extraClearance = 0.12,
-    double previousSide = 0.0,
-    bool lockPreviousSide = false,
-    double switchPenalty = 0.8,
-    double initialTurnPenalty = 0.25,
-    bool hardLockPreviousSide = false)
+    const PlanOptions &opts)
 {
+    const double extraClearance = opts.extraClearance;
+    const double previousSide = opts.previousSide;
+    const bool lockPreviousSide = opts.lockPreviousSide;
+    const double switchPenalty = opts.switchPenalty;
+    const double initialTurnPenalty = opts.initialTurnPenalty;
+    const bool hardLockPreviousSide = opts.hardLockPreviousSide;
+
     PathPlan result;
     result.waypoint = goal;
+    result.projectedGoal = goal;
     result.directLength = finite(goal) ? distance({}, goal) : 0.0;
     result.pathLength = result.directLength;
     if (!finite(goal) || result.directLength <= 1e-6) return result;
@@ -137,6 +333,18 @@ inline PathPlan planPath(
         CircleObstacle obstacle = input;
         obstacle.radius += std::max(0.0, extraClearance);
         obstacles.push_back(obstacle);
+    }
+
+    if (opts.projectBlockedGoal && !obstacles.empty()) {
+        Position2D projected = goal;
+        if (projectGoalOutsideObstacles(goal, obstacles, opts.fieldBounds, projected)) {
+            goal = projected;
+            result.goalProjected = true;
+            result.projectedGoal = goal;
+            result.waypoint = goal;
+            result.directLength = distance({}, goal);
+            result.pathLength = result.directLength;
+        }
     }
 
     bool directClear = true;
@@ -159,13 +367,6 @@ inline PathPlan planPath(
     }
 
     if (!overlappingObstacles.empty()) {
-        // A conventional visibility graph cannot leave an obstacle containing
-        // its origin: every first edge intersects that obstacle. Sample an
-        // outward ray and return a short local escape waypoint. Replanning a
-        // bounded step avoids rejecting every ray only because a different,
-        // more distant obstacle intersects the full route out. The strict
-        // candidate condition makes distance from every overlapping centre
-        // non-decreasing along the ray.
         constexpr int kEscapeDirectionSamples = 72;
         constexpr double kPi = 3.14159265358979323846;
         const double goalAngle = std::atan2(goal.y, goal.x);
@@ -187,7 +388,6 @@ inline PathPlan planPath(
             for (const std::size_t index : overlappingObstacles) {
                 const auto &obstacle = obstacles[index];
                 const double along = dot(obstacle.center, direction);
-                // Positive means the first motion approaches this centre.
                 if (along > 1e-5) monotonic = false;
                 const double centerDistanceSquared =
                     dot(obstacle.center, obstacle.center);
@@ -202,6 +402,9 @@ inline PathPlan planPath(
             const double waypointDistance = std::min(
                 0.60, std::max(0.20, exitDistance + 0.15));
             const Position2D waypoint = direction * waypointDistance;
+            if (opts.fieldBounds.enabled && !opts.fieldBounds.containsRobotFramePoint(waypoint)) {
+                continue;
+            }
             bool clearOfOtherObstacles = true;
             for (std::size_t i = 0; i < obstacles.size(); ++i) {
                 const bool wasOverlapping = std::find(
@@ -295,25 +498,28 @@ inline PathPlan planPath(
     nodes.push_back({goal, std::numeric_limits<std::size_t>::max(), -1});
     for (std::size_t i = 0; i < obstacles.size(); ++i) {
         const auto &obstacle = obstacles[i];
-        // A slight outward offset keeps floating point tangent contacts from
-        // being classified as a collision by the next control cycle.
         const double radius = obstacle.radius + 0.03;
         for (int sample = 0; sample < kSamplesPerCircle; ++sample) {
             const double angle = 2.0 * kPi * sample / kSamplesPerCircle;
-            nodes.push_back({
-                {obstacle.center.x + radius * std::cos(angle),
-                 obstacle.center.y + radius * std::sin(angle)},
-                i,
-                sample});
+            const Position2D pt{
+                obstacle.center.x + radius * std::cos(angle),
+                obstacle.center.y + radius * std::sin(angle),
+            };
+            if (opts.fieldBounds.enabled && !opts.fieldBounds.containsRobotFramePoint(pt)) {
+                continue;
+            }
+            nodes.push_back({pt, i, sample});
         }
     }
 
     const std::size_t nodeCount = nodes.size();
     const double infinity = std::numeric_limits<double>::infinity();
     std::vector<double> cost(nodeCount, infinity);
+    std::vector<double> geomLength(nodeCount, infinity);
     std::vector<std::size_t> previous(nodeCount, nodeCount);
     std::vector<bool> visited(nodeCount, false);
     cost[0] = 0.0;
+    geomLength[0] = 0.0;
     for (std::size_t iteration = 0; iteration < nodeCount; ++iteration) {
         std::size_t current = nodeCount;
         double currentCost = infinity;
@@ -340,8 +546,6 @@ inline PathPlan planPath(
                 }
             }
             if (!clear) {
-                // Consecutive boundary samples represent a safe circular arc,
-                // even though their straight chord crosses the inflated disk.
                 const bool sameObstacle =
                     nodes[current].obstacleIndex !=
                         std::numeric_limits<std::size_t>::max() &&
@@ -358,11 +562,27 @@ inline PathPlan planPath(
                 nodes[current].obstacleIndex !=
                     std::numeric_limits<std::size_t>::max()) {
                 edgeLength = 2.0 * (obstacles[nodes[current].obstacleIndex].radius +
-                    0.03) * std::sin(3.14159265358979323846 /
-                        kSamplesPerCircle);
+                    0.03) * std::sin(kPi / kSamplesPerCircle);
             }
             if (!std::isfinite(edgeLength) || edgeLength <= 1e-6) continue;
+
+            const Position2D delta = nodes[next].point - nodes[current].point;
+            const double edgeAngle = std::atan2(delta.y, delta.x);
             double edgeCost = edgeLength;
+            if (opts.kinematics.enabled) {
+                // Humanoid travel-time cost (normalised by vxMax so units stay metres-equivalent)
+                const double effSpeed = opts.kinematics.effectiveSpeed(edgeAngle);
+                edgeCost = edgeLength * (std::max(0.1, opts.kinematics.vxMax) / effSpeed);
+                if (previous[current] != nodeCount) {
+                    const Position2D prevDelta =
+                        nodes[current].point - nodes[previous[current]].point;
+                    const double prevAngle = std::atan2(prevDelta.y, prevDelta.x);
+                    const double bend = std::fabs(std::atan2(
+                        std::sin(edgeAngle - prevAngle),
+                        std::cos(edgeAngle - prevAngle)));
+                    edgeCost += opts.kinematics.turnPenaltyPerRad * bend;
+                }
+            }
             if (current == 0) {
                 edgeCost += std::max(0.0, initialTurnPenalty) * std::fabs(
                     std::atan2(nodes[next].point.y, nodes[next].point.x));
@@ -374,6 +594,7 @@ inline PathPlan planPath(
             const double candidate = cost[current] + edgeCost;
             if (candidate < cost[next]) {
                 cost[next] = candidate;
+                geomLength[next] = geomLength[current] + edgeLength;
                 previous[next] = current;
             }
         }
@@ -403,10 +624,30 @@ inline PathPlan planPath(
         result.avoidanceSide = result.waypoint.y > 0.05
             ? 1.0 : (result.waypoint.y < -0.05 ? -1.0 : 0.0);
     }
-    result.pathLength = cost[1];
+    result.pathLength = std::isfinite(geomLength[1]) ? geomLength[1] : cost[1];
     result.minimumClearance = segmentClearance({}, result.waypoint, obstacles);
     result.direct = false;
     return result;
+}
+
+inline PathPlan planPath(
+    Position2D goal,
+    const std::vector<CircleObstacle> &inputObstacles,
+    double extraClearance = 0.12,
+    double previousSide = 0.0,
+    bool lockPreviousSide = false,
+    double switchPenalty = 0.8,
+    double initialTurnPenalty = 0.25,
+    bool hardLockPreviousSide = false)
+{
+    PlanOptions opts{};
+    opts.extraClearance = extraClearance;
+    opts.previousSide = previousSide;
+    opts.lockPreviousSide = lockPreviousSide;
+    opts.switchPenalty = switchPenalty;
+    opts.initialTurnPenalty = initialTurnPenalty;
+    opts.hardLockPreviousSide = hardLockPreviousSide;
+    return planPathWithOptions(goal, inputObstacles, opts);
 }
 
 inline double velocityForPath(

@@ -31,13 +31,24 @@ struct FreeKickPlanState
 struct OpenPlayPassState
 {
     bool active = false;
+    int action = 0; // 0=Shoot, 1=Pass, 2=Dribble
     int receiverId = 0;
     Point target{0.0, 0.0, 0.0};
     double passDir = 0.0;
+    double dribbleDir = 0.0;
+    double dribbleSide = 0.0;
+    double recommendedPassSpeed = 0.90;
+    int recommendedKickMsec = 900;
+    bool prevShotBlocked = false;
     double score = 0.0;
     string reason = "inactive";
     rclcpp::Time updatedAt{0, 0, RCL_STEADY_TIME};
+    rclcpp::Time committedAt{0, 0, RCL_STEADY_TIME};
+    rclcpp::Time lastShotBlockedAt{0, 0, RCL_STEADY_TIME};
     rclcpp::Time postPassYieldUntil{0, 0, RCL_STEADY_TIME};
+    int lastPasserId = 0;
+    int passChainCount = 0;
+    rclcpp::Time lastPassReceivedAt{0, 0, RCL_STEADY_TIME};
 };
 
 using namespace std;

@@ -156,6 +156,18 @@ brain_node:
         field_margin: 0.60
         max_teammate_age_ms: 2000.0
         max_backward_when_blocked: 1.5
+        shot_block_exit_corridor_width: 0.85
+        pass_lane_exit_clearance: 0.48
+        direct_shot_exit_range: 3.8
+        kicker_pressure_radius: 0.90
+        midfield_progression_range: 5.0
+        alignment_cost_weight: 0.35
+        commit_duration_ms: 1300.0
+        commit_max_ball_range: 0.85
+        bounce_back_cooldown_ms: 3500.0
+        wall_pass_min_forward_gain: 1.5
+        max_pass_chain_without_progress: 2
+        enable_dribble_fallback: true
       far_set_play_search:
         enable: true                 # 任一方门球/角球很远且看不到球时，先去球应出现的半场搜索
         trigger_x: 0.5               # 越过中线至少 0.5 m 才算进入目标半场，避免在中线附近反复切换
@@ -190,6 +202,12 @@ brain_node:
       enable_ball_obstacle: true
       ball_obstacle_radius: 0.28
       ball_obstacle_max_age_msecs: 500.0
+      enable_own_goal_area_exclusion: true
+      teammate_projection_secs: 0.50
+      enable_velocity_ramp: true
+      max_accel_x: 2.5
+      max_accel_y: 2.0
+      max_accel_theta: 5.0
       avoid_person: true
       freekick_start_placing_safe_distance: 0.5
       freekick_start_placing_avoid_secs: 1.5

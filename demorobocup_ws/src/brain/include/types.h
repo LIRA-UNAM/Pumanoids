@@ -248,6 +248,11 @@ struct TMStatus {
     int passReceiverId = 0; // >0 when teammate is signaling an open-play pass to this player
     double passTargetX = 0.0;
     double passTargetY = 0.0;
+    int lastPasserId = 0;
+    int passChainCount = 0;
+    double robotVelXToField = 0.0;
+    double robotVelYToField = 0.0;
+    bool hasRobotPoseSample = false;
     rclcpp::Time timeLastDirectBallObs; // Local reconstructed timestamp of teammate direct ball detection
 };
 

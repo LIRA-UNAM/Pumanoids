@@ -7,6 +7,7 @@
 
 #include "brain.h"
 #include "brain_tree.h"
+#include "freekick_policy.h"
 #include "goalkeeper/goalkeeper_manager.h"
 #include "utils/math.h"
 
@@ -365,11 +366,54 @@ NodeStatus GoalieDecide::tick()
         std::isfinite(brain->data->ball.range) &&
         brain->data->ball.range <= cfg.perceptionCloseBallRange;
 
-    // Clearance direction radially away from own goal center.
+    const bool closeBall =
+        directBall &&
+        std::isfinite(brain->data->ball.range) &&
+        brain->data->ball.range <= cfg.perceptionCloseBallRange;
+
+    // Clearance direction radially away from own goal center, upgraded to an
+    // outlet pass to an open striker teammate during GOAL_KICK or controlled clearances.
     const auto &fd = brain->config->fieldDimensions;
     const Point &refBall = localKnown ? brain->data->ball.posToField : brain->data->tmBall.posToField;
     const double ownGoalX = -fd.length / 2.0;
-    const double clearanceDir = std::atan2(refBall.y, std::max(0.15, refBall.x - ownGoalX));
+    double clearanceDir = std::atan2(refBall.y, std::max(0.15, refBall.x - ownGoalX));
+    const bool controlledGoalieClearance =
+        !st.postBlockClearance &&
+        (!closeBall || brain->data->realGameSubState == "GOAL_KICK");
+    if (controlledGoalieClearance) {
+        std::vector<freekick_policy::SetPlayTeammate> teammates;
+        const auto tmSnap = brain->data->snapshotTeamStatuses();
+        const int numPlayers = std::clamp(brain->config->numOfPlayers, 1, HL_MAX_NUM_PLAYERS);
+        for (int idx = 0; idx < numPlayers; ++idx) {
+            const int pid = idx + 1;
+            if (pid == brain->config->playerId) continue;
+            if (brain->data->penalty[idx] != PENALTY_NONE) continue;
+            const auto &tm = tmSnap[static_cast<std::size_t>(idx)];
+            if (!tm.isAlive) continue;
+            if (brain->monotonicElapsedMs(tm.timeLastCom) > 1500.0) continue;
+            teammates.push_back({
+                pid,
+                {tm.robotPoseToField.x, tm.robotPoseToField.y},
+                tm.isAlive,
+                tm.role == "striker",
+            });
+        }
+        std::vector<freekick_policy::Point> opponents;
+        for (const auto &robot : brain->data->getRobots()) {
+            if (robot.label == "Opponent" || robot.label == "Person") {
+                opponents.push_back({robot.posToField.x, robot.posToField.y});
+            }
+        }
+        const auto outlet = freekick_policy::chooseGoalKickPassTarget(
+            {refBall.x, refBall.y},
+            brain->config->playerId,
+            teammates,
+            opponents,
+            {fd.length, fd.width});
+        if (outlet.found && outlet.isPassToTeammate) {
+            clearanceDir = std::atan2(outlet.target.y - refBall.y, outlet.target.x - refBall.x);
+        }
+    }
     brain->data->kickDir = clearanceDir;
 
     const double alignmentErr = toPInPI(clearanceDir - brain->data->robotBallAngleToField);
@@ -392,11 +436,6 @@ NodeStatus GoalieDecide::tick()
         st.aerialBallDetected ||
         (std::isfinite(st.estimatedBallZ) && st.estimatedBallZ > 0.30);
     const bool mayClaim = goalkeeper::canGoalkeeperClaimBall(claimIn) && !ballAirborneNow;
-
-    const bool closeBall =
-        directBall &&
-        std::isfinite(brain->data->ball.range) &&
-        brain->data->ball.range <= cfg.perceptionCloseBallRange;
 
     std::string prevDecision;
     getInput("decision_in", prevDecision);

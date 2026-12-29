@@ -3,6 +3,7 @@
 #include <iostream>
 #include <vector>
 
+#include "freekick_policy.h"
 #include "goalkeeper/config.h"
 #include "goalkeeper/control.h"
 #include "goalkeeper/coordinator.h"
@@ -512,6 +513,30 @@ void testAnisotropicDiagonalCutoffAndUrgentOverride()
     assert(std::abs(bcoWide.cmd.vtheta) < kEps);
 }
 
+void testGoalkeeperOutletPassVsCommLoss()
+{
+    freekick_policy::Field field{14.0, 9.0};
+    const freekick_policy::Point ball{-6.2, 0.0};
+    // Open wide striker on left wing vs blocked central striker -> selects wide open striker.
+    const std::vector<freekick_policy::SetPlayTeammate> tms = {
+        {2, {-2.5, 0.0}, true, true},
+        {3, {-2.2, 2.8}, true, true},
+    };
+    const std::vector<freekick_policy::Point> opps = {{-4.0, 0.0}};
+    const auto outlet = freekick_policy::chooseGoalKickPassTarget(ball, 1, tms, opps, field);
+    assert(outlet.found && outlet.isPassToTeammate);
+    assert(outlet.receiverId == 3);
+    assert(outlet.target.y > 2.0);
+
+    // Communication loss (no live teammates) -> returns !found so goalkeeper
+    // degrades autonomously to radial forward clearance without blocking.
+    const std::vector<freekick_policy::SetPlayTeammate> deadTms = {
+        {2, {-2.5, 0.0}, false, true},
+    };
+    const auto noComm = freekick_policy::chooseGoalKickPassTarget(ball, 1, deadTms, opps, field);
+    assert(!noComm.found);
+}
+
 } // namespace
 
 int main()
@@ -526,6 +551,7 @@ int main()
     testMonocularAerialCorrection();
     testApproachingBallPendingInDecision();
     testAnisotropicDiagonalCutoffAndUrgentOverride();
+    testGoalkeeperOutletPassVsCommLoss();
     std::cout << "All goalkeeper policy unit tests PASSED." << std::endl;
     return 0;
 }

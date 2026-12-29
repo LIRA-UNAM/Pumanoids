@@ -66,5 +66,14 @@ int main()
     ok &= expectNear("right sideline set play turns inward",
                      directionForIndirectSetPlay(2.0, -6.0, 11.0, 14.0), kPi / 2.0);
 
+    // Goal-opening exclusion check: a safe throw-in directed back-inward near the
+    // opponent corner must stay strictly outside the opponent goal-opening minor arc.
+    const double cornerX = 3.7, cornerY = 2.85, halfLen = 4.5, halfGoal = 0.9;
+    const double topPostAng = std::atan2(halfGoal - cornerY, halfLen - cornerX);
+    const double botPostAng = std::atan2(-halfGoal - cornerY, halfLen - cornerX);
+    const double safeThrowInDir = directionToTarget(cornerX, cornerY, 3.0, 0.8, -kPi / 2.0);
+    ok &= expectFalse("safe corner throw-in must stay outside opponent goal opening",
+                      isAngleWithinMinorArc(safeThrowInDir, topPostAng, botPostAng));
+
     return ok ? 0 : 1;
 }

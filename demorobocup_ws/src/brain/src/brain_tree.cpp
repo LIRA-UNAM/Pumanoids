@@ -1122,15 +1122,29 @@ NodeStatus Chase::tick()
 
     if (fabs(toPInPI(kickDir - theta_rb)) < dirThreshold) {
         targetType = "direct";
-        target_f.x = ballPos.x - dist * cos(kickDir);
-        target_f.y = ballPos.y - dist * sin(kickDir);
+        const double stanceBackoff = (!goalieV2 && ballRange > 0.55)
+            ? std::max(dist, 0.40)
+            : dist;
+        const auto stance = robot_path_planner_policy::computeApproachStancePoint(
+            {ballPos.x, ballPos.y}, kickDir, stanceBackoff);
+        target_f.x = stance.x;
+        target_f.y = stance.y;
     } else {
         targetType = "circle_back";
-        double cbDirThreshold = -0.2 * circleBackDir;
-        circleBackDir = toPInPI(theta_br - kickDir) > cbDirThreshold ? 1.0 : -1.0;
-        double tanTheta = theta_br + circleBackDir * acos(min(1.0, safeDist / max(ballRange, 1e-5)));
-        target_f.x = ballPos.x + safeDist * cos(tanTheta);
-        target_f.y = ballPos.y + safeDist * sin(tanTheta);
+        if (!goalieV2 && avoidObstacle && ballRange > 0.65) {
+            // Approach the stance point behind the ball; planRobotPath treats the ball
+            // itself as a temporary obstacle so the visibility graph routes cleanly around it.
+            const auto stance = robot_path_planner_policy::computeApproachStancePoint(
+                {ballPos.x, ballPos.y}, kickDir, std::max(dist, 0.42));
+            target_f.x = stance.x;
+            target_f.y = stance.y;
+        } else {
+            double cbDirThreshold = -0.2 * circleBackDir;
+            circleBackDir = toPInPI(theta_br - kickDir) > cbDirThreshold ? 1.0 : -1.0;
+            double tanTheta = theta_br + circleBackDir * acos(min(1.0, safeDist / max(ballRange, 1e-5)));
+            target_f.x = ballPos.x + safeDist * cos(tanTheta);
+            target_f.y = ballPos.y + safeDist * sin(tanTheta);
+        }
     }
 
     if (goalieV2 && brain->goalkeeper->config().chaseDefensiveClampEnabled) {
@@ -2386,6 +2400,37 @@ NodeStatus CalcKickDir::tick()
         freeKickPlanSnapshot.kickerId == brain->config->playerId &&
         freeKickPlanSnapshot.receiverId > 0;
 
+    auto buildSetPlayActors = [&](
+        std::vector<freekick_policy::SetPlayTeammate> &teammatesOut,
+        std::vector<freekick_policy::Point> &opponentsOut) {
+        teammatesOut.clear();
+        opponentsOut.clear();
+        const auto tmSnap = brain->data->snapshotTeamStatuses();
+        const int numPlayers = std::clamp(brain->config->numOfPlayers, 1, HL_MAX_NUM_PLAYERS);
+        for (int idx = 0; idx < numPlayers; ++idx) {
+            const int pid = idx + 1;
+            if (pid == brain->config->playerId) continue;
+            if (brain->data->penalty[idx] != PENALTY_NONE) continue;
+            const auto &tm = tmSnap[static_cast<std::size_t>(idx)];
+            if (!tm.isAlive) continue;
+            if (brain->monotonicElapsedMs(tm.timeLastCom) > 2000.0) continue;
+            teammatesOut.push_back({
+                pid,
+                {tm.robotPoseToField.x, tm.robotPoseToField.y},
+                tm.isAlive,
+                tm.role == "striker",
+            });
+        }
+        for (const auto &robot : brain->data->getRobots()) {
+            if (robot.label == "Opponent" || robot.label == "Person") {
+                opponentsOut.push_back({robot.posToField.x, robot.posToField.y});
+            }
+        }
+    };
+
+    const freekick_policy::Field fkField{fd.length, fd.width};
+    const freekick_policy::Point fkBall{bPos.x, bPos.y};
+
     if (indirectFirstTouchPass) {
         brain->clearOpenPlayPassState("indirect_freekick");
         nextKickType = "cross";
@@ -2397,21 +2442,107 @@ NodeStatus CalcKickDir::tick()
             shootDir);
     }
     else if (
-        brain->data->realGameSubState == "CORNER_KICK"
+        brain->data->realGameSubState == "THROW_IN"
         && brain->data->isFreekickKickingOff
     ) {
-        brain->clearOpenPlayPassState("corner_kick");
-        // 我方角球：往中圈方向开, 而不是直接冲向球门。
+        // RoboCup HSL Law 15: a goal cannot be scored directly from a throw-in.
+        // Even if no teammate was available for a 2-touch plan, never shoot at the goal.
+        std::vector<freekick_policy::SetPlayTeammate> teammates;
+        std::vector<freekick_policy::Point> opponents;
+        buildSetPlayActors(teammates, opponents);
+        const auto safeTarget = freekick_policy::chooseSafeThrowInFallbackTarget(
+            fkBall, opponents, fkField, fd.goalWidth);
+        brain->clearOpenPlayPassState("throw_in_safe_fallback");
         nextKickType = "cross";
         color = 0xFF00FFFF;
         nextKickDir = kick_geometry::directionToTarget(
-            bPos.x, bPos.y, 0.0, 0.0, shootDir);
+            bPos.x, bPos.y, safeTarget.x, safeTarget.y, shootDir);
+    }
+    else if (
+        brain->data->realGameSubState == "CORNER_KICK"
+        && brain->data->isFreekickKickingOff
+    ) {
+        std::vector<freekick_policy::SetPlayTeammate> teammates;
+        std::vector<freekick_policy::Point> opponents;
+        buildSetPlayActors(teammates, opponents);
+        const auto cornerTarget = freekick_policy::chooseCornerKickTarget(
+            fkBall, brain->config->playerId, teammates, opponents, fkField);
+        if (cornerTarget.isPassToTeammate && cornerTarget.receiverId > 0) {
+            std::lock_guard<std::mutex> cooperationLock(brain->data->cooperationMutex);
+            brain->data->openPlayPass.active = true;
+            brain->data->openPlayPass.receiverId = cornerTarget.receiverId;
+            brain->data->openPlayPass.target = {cornerTarget.target.x, cornerTarget.target.y, 0.0};
+            brain->data->openPlayPass.passDir = kick_geometry::directionToTarget(
+                bPos.x, bPos.y, cornerTarget.target.x, cornerTarget.target.y, shootDir);
+            brain->data->openPlayPass.reason = cornerTarget.reason;
+            brain->data->openPlayPass.updatedAt = brain->monotonicNow();
+        } else {
+            brain->clearOpenPlayPassState("corner_kick");
+        }
+        nextKickType = "cross";
+        color = 0xFF00FFFF;
+        nextKickDir = kick_geometry::directionToTarget(
+            bPos.x, bPos.y, cornerTarget.target.x, cornerTarget.target.y, shootDir);
+    }
+    else if (
+        brain->data->realGameSubState == "GOAL_KICK"
+        && brain->data->isFreekickKickingOff
+    ) {
+        std::vector<freekick_policy::SetPlayTeammate> teammates;
+        std::vector<freekick_policy::Point> opponents;
+        buildSetPlayActors(teammates, opponents);
+        const auto outlet = freekick_policy::chooseGoalKickPassTarget(
+            fkBall, brain->config->playerId, teammates, opponents, fkField);
+        if (outlet.found && outlet.isPassToTeammate) {
+            std::lock_guard<std::mutex> cooperationLock(brain->data->cooperationMutex);
+            brain->data->openPlayPass.active = true;
+            brain->data->openPlayPass.receiverId = outlet.receiverId;
+            brain->data->openPlayPass.target = {outlet.target.x, outlet.target.y, 0.0};
+            brain->data->openPlayPass.passDir = kick_geometry::directionToTarget(
+                bPos.x, bPos.y, outlet.target.x, outlet.target.y, shootDir);
+            brain->data->openPlayPass.reason = outlet.reason;
+            brain->data->openPlayPass.updatedAt = brain->monotonicNow();
+            nextKickType = "cross";
+            color = 0x00FFFFFF;
+            nextKickDir = brain->data->openPlayPass.passDir;
+        } else {
+            brain->clearOpenPlayPassState("goal_kick_direct_clear");
+        }
+    }
+    else if (
+        brain->data->isKickingOff &&
+        brain->tree->getEntry<string>("player_role") == "striker" &&
+        brain->data->tmImLead &&
+        std::hypot(bPos.x, bPos.y) <= fd.circleRadius + 0.15
+    ) {
+        // RoboCup HSL Law 8: goal may not be scored directly from kick-off;
+        // either pass to a teammate or push the ball outside the center circle first.
+        std::vector<freekick_policy::SetPlayTeammate> teammates;
+        std::vector<freekick_policy::Point> opponents;
+        buildSetPlayActors(teammates, opponents);
+        const auto koTarget = freekick_policy::chooseKickoffRestartTarget(
+            fkBall, brain->config->playerId, teammates, opponents, fkField, fd.circleRadius);
+        if (koTarget.isPassToTeammate && koTarget.receiverId > 0) {
+            std::lock_guard<std::mutex> cooperationLock(brain->data->cooperationMutex);
+            brain->data->openPlayPass.active = true;
+            brain->data->openPlayPass.receiverId = koTarget.receiverId;
+            brain->data->openPlayPass.target = {koTarget.target.x, koTarget.target.y, 0.0};
+            brain->data->openPlayPass.passDir = kick_geometry::directionToTarget(
+                bPos.x, bPos.y, koTarget.target.x, koTarget.target.y, shootDir);
+            brain->data->openPlayPass.reason = koTarget.reason;
+            brain->data->openPlayPass.updatedAt = brain->monotonicNow();
+        } else {
+            brain->clearOpenPlayPassState("kickoff_solo_exit");
+        }
+        nextKickType = "cross";
+        color = 0x00FFFFFF;
+        nextKickDir = kick_geometry::directionToTarget(
+            bPos.x, bPos.y, koTarget.target.x, koTarget.target.y, shootDir);
     }
     else if (
         brain->tree->getEntry<string>("player_role") == "striker" &&
         brain->data->tmImLead &&
-        !brain->data->isFreekickKickingOff &&
-        !brain->isDefensing()
+        !brain->data->isFreekickKickingOff
     ) {
         const double goalAngleSpan = kick_geometry::minorArcWidth(thetal, thetar);
         const auto passDecision = brain->evaluateOpenPlayPass(shootDir, goalAngleSpan);
@@ -2425,15 +2556,25 @@ NodeStatus CalcKickDir::tick()
                 brain->log->log(
                     "debug/open_play_pass",
                     rerun::TextLog(format(
-                        "pass -> P%d target=(%.2f,%.2f) dir=%.2f score=%.2f reason=%s",
+                        "pass -> P%d target=(%.2f,%.2f) dir=%.2f speed=%.2f score=%.2f reason=%s",
                         passDecision.receiverId,
                         passDecision.target.x,
                         passDecision.target.y,
                         passDecision.passDir,
+                        passDecision.recommendedPassSpeed,
                         passDecision.score,
                         passDecision.reason)));
             }
 #endif
+        } else if (passDecision.action == open_play_pass_policy::Action::Dribble) {
+            nextKickType = "cross";
+            color = 0xFFA500FF;
+            nextKickDir = passDecision.dribbleDir;
+        } else if (brain->isDefensing()) {
+            nextKickType = "block";
+            color = 0xFFFF00FF;
+            nextKickDir = kick_geometry::directionToTarget(
+                -fd.length / 2.0, 0.0, bPos.x, bPos.y, shootDir);
         } else if (goalAngleSpan < crossThreshold && bPos.x > fd.circleRadius) {
             nextKickType = "cross";
             color = 0xFF00FFFF;
@@ -3073,6 +3214,13 @@ NodeStatus Kick::onStart()
         double speed = goalieV2
             ? std::min(brain->goalkeeper->config().kickDefaultSpeedLimit, brain->goalkeeper->config().robotVxMax)
             : getInput<double>("speed_limit").value();
+        if (!goalieV2 && brain->tree->getEntry<string>("decision") == "cross") {
+            std::lock_guard<std::mutex> cooperationLock(brain->data->cooperationMutex);
+            if (brain->data->openPlayPass.active ||
+                brain->data->openPlayPass.action == static_cast<int>(open_play_pass_policy::Action::Dribble)) {
+                speed = std::clamp(brain->data->openPlayPass.recommendedPassSpeed, 0.45, speed);
+            }
+        }
         bool softKickoff = true;
         double softKickoffSpeed = 0.3;
         brain->get_parameter("strategy.soft_kickoff", softKickoff);
@@ -3187,6 +3335,13 @@ NodeStatus Kick::onRunning()
         double speed = goalieV2
             ? std::min(brain->goalkeeper->config().kickDefaultSpeedLimit, brain->goalkeeper->config().robotVxMax)
             : getInput<double>("speed_limit").value();
+        if (!goalieV2 && brain->tree->getEntry<string>("decision") == "cross") {
+            std::lock_guard<std::mutex> cooperationLock(brain->data->cooperationMutex);
+            if (brain->data->openPlayPass.active ||
+                brain->data->openPlayPass.action == static_cast<int>(open_play_pass_policy::Action::Dribble)) {
+                speed = std::clamp(brain->data->openPlayPass.recommendedPassSpeed, 0.45, speed);
+            }
+        }
         msecs = msecs + brain->data->ball.range / std::max(0.1, speed) * 1000;
         if (brain->msecsSince(_startTime) > msecs) { // 完成踢球动作
             brain->notifyFreeKickCompleted();

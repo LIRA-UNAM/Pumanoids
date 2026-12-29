@@ -223,11 +223,13 @@ int preferredShadowSide(const Point &ball, double leaderKickDir, int leaderId,
         });
 }
 
-Pose2D calculateAssistSlotTarget(AssistSlot slot, const Point &ball,
-                                 double leaderKickDir, int leaderId,
-                                 int shadowSideOverride,
-                                 size_t assistCount,
-                                 const FieldDimensions &field)
+Pose2D calculateAssistSlotTarget(
+    AssistSlot slot, const Point &ball,
+    double leaderKickDir, int leaderId,
+    int shadowSideOverride,
+    size_t assistCount,
+    const FieldDimensions &field,
+    const std::vector<assist_strategy_policy::Point> &opponents = {})
 {
     const int shadowSide = std::abs(shadowSideOverride) == 1
         ? shadowSideOverride
@@ -241,7 +243,8 @@ Pose2D calculateAssistSlotTarget(AssistSlot slot, const Point &ball,
             field.width,
             field.penaltyAreaLength,
             field.goalAreaLength,
-        });
+        },
+        opponents);
     const auto target = targets[static_cast<size_t>(slot)];
     return {
         target.x,
@@ -577,6 +580,18 @@ Brain::Brain() : rclcpp::Node("brain_node")
     declare_parameter<double>("strategy.open_play_pass.field_margin", 0.60);
     declare_parameter<double>("strategy.open_play_pass.max_teammate_age_ms", 2000.0);
     declare_parameter<double>("strategy.open_play_pass.max_backward_when_blocked", 1.5);
+    declare_parameter<double>("strategy.open_play_pass.shot_block_exit_corridor_width", 0.85);
+    declare_parameter<double>("strategy.open_play_pass.pass_lane_exit_clearance", 0.48);
+    declare_parameter<double>("strategy.open_play_pass.direct_shot_exit_range", 3.8);
+    declare_parameter<double>("strategy.open_play_pass.kicker_pressure_radius", 0.90);
+    declare_parameter<double>("strategy.open_play_pass.midfield_progression_range", 5.0);
+    declare_parameter<double>("strategy.open_play_pass.alignment_cost_weight", 0.35);
+    declare_parameter<double>("strategy.open_play_pass.commit_duration_ms", 1300.0);
+    declare_parameter<double>("strategy.open_play_pass.commit_max_ball_range", 0.85);
+    declare_parameter<double>("strategy.open_play_pass.bounce_back_cooldown_ms", 3500.0);
+    declare_parameter<double>("strategy.open_play_pass.wall_pass_min_forward_gain", 1.5);
+    declare_parameter<int>("strategy.open_play_pass.max_pass_chain_without_progress", 2);
+    declare_parameter<bool>("strategy.open_play_pass.enable_dribble_fallback", true);
     declare_parameter<bool>("strategy.far_set_play_search.enable", true);
     declare_parameter<double>("strategy.far_set_play_search.trigger_x", 0.0);
     declare_parameter<double>("strategy.far_set_play_search.field_target_x_ratio", 0.25);
@@ -610,6 +625,12 @@ Brain::Brain() : rclcpp::Node("brain_node")
     declare_parameter<bool>("obstacle_avoidance.enable_ball_obstacle", true);
     declare_parameter<double>("obstacle_avoidance.ball_obstacle_radius", 0.28);
     declare_parameter<double>("obstacle_avoidance.ball_obstacle_max_age_msecs", 500.0);
+    declare_parameter<bool>("obstacle_avoidance.enable_own_goal_area_exclusion", true);
+    declare_parameter<double>("obstacle_avoidance.teammate_projection_secs", 0.50);
+    declare_parameter<bool>("obstacle_avoidance.enable_velocity_ramp", true);
+    declare_parameter<double>("obstacle_avoidance.max_accel_x", 2.5);
+    declare_parameter<double>("obstacle_avoidance.max_accel_y", 2.0);
+    declare_parameter<double>("obstacle_avoidance.max_accel_theta", 5.0);
     declare_parameter<bool>("obstacle_avoidance.avoid_person", true);
     declare_parameter<double>("obstacle_avoidance.freekick_start_placing_safe_distance", 0.5);
     declare_parameter<double>("obstacle_avoidance.freekick_start_placing_avoid_secs", 1.5);
@@ -1857,6 +1878,12 @@ void Brain::handleCooperation() {
         }
 
         if (isUsableAssistSlot(data->tmMyAssistSlot)) {
+            std::vector<assist_strategy_policy::Point> assistOpponents;
+            for (const auto &robot : data->getRobots()) {
+                if (robot.label == "Opponent" || robot.label == "Person") {
+                    assistOpponents.push_back({robot.posToField.x, robot.posToField.y});
+                }
+            }
             Pose2D candidateTarget = calculateAssistSlotTarget(
                 data->tmMyAssistSlot,
                 formationBall,
@@ -1864,7 +1891,8 @@ void Brain::handleCooperation() {
                 data->tmBallOwnerId,
                 data->tmFormationShadowSide,
                 assistantIds.size(),
-                config->fieldDimensions);
+                config->fieldDimensions,
+                assistOpponents);
             const double targetShift = std::hypot(
                 candidateTarget.x - data->tmAssistTarget.x,
                 candidateTarget.y - data->tmAssistTarget.y);
@@ -1941,7 +1969,9 @@ void Brain::updateFreeKickPlan()
     freekick_policy::Type currentType = freekick_policy::Type::None;
     if (realSub == "DIRECT_FREEKICK") {
         currentType = freekick_policy::Type::Direct;
-    } else if (realSub == "INDIRECT_FREEKICK") {
+    } else if (realSub == "INDIRECT_FREEKICK" || realSub == "THROW_IN") {
+        // RoboCup HSL Laws 13 & 15: neither indirect free kicks nor throw-ins
+        // may score directly; plan a 2-touch restart whenever a teammate is alive.
         currentType = freekick_policy::Type::Indirect;
     }
 
@@ -1995,8 +2025,10 @@ void Brain::updateFreeKickPlan()
                     continue;
                 }
                 const freekick_policy::Point receiverPt{candidatePose.x, candidatePose.y};
+                const bool avoidDirectGoal = (realSub == "THROW_IN" || realSub == "INDIRECT_FREEKICK");
                 const auto target = freekick_policy::chooseIndirectPassTarget(
-                    ballPt, receiverPt, opponents, field);
+                    ballPt, receiverPt, opponents, field,
+                    avoidDirectGoal, config->fieldDimensions.goalWidth);
                 const double score = freekick_policy::indirectPassScore(
                     ballPt, target, receiverPt, opponents);
                 if (score > bestScore) {
@@ -2123,16 +2155,47 @@ open_play_pass_policy::Decision Brain::evaluateOpenPlayPass(
     ctx.config.fieldMargin = get_parameter("strategy.open_play_pass.field_margin").as_double();
     ctx.config.maxTeammateAgeMs = get_parameter("strategy.open_play_pass.max_teammate_age_ms").as_double();
     ctx.config.maxBackwardWhenBlocked = get_parameter("strategy.open_play_pass.max_backward_when_blocked").as_double();
+    ctx.config.shotBlockExitCorridorWidth = get_parameter("strategy.open_play_pass.shot_block_exit_corridor_width").as_double();
+    ctx.config.passLaneExitClearance = get_parameter("strategy.open_play_pass.pass_lane_exit_clearance").as_double();
+    ctx.config.directShotExitRange = get_parameter("strategy.open_play_pass.direct_shot_exit_range").as_double();
+    ctx.config.kickerPressureRadius = get_parameter("strategy.open_play_pass.kicker_pressure_radius").as_double();
+    ctx.config.midfieldProgressionRange = get_parameter("strategy.open_play_pass.midfield_progression_range").as_double();
+    ctx.config.alignmentCostWeight = get_parameter("strategy.open_play_pass.alignment_cost_weight").as_double();
+    ctx.config.commitDurationMs = get_parameter("strategy.open_play_pass.commit_duration_ms").as_double();
+    ctx.config.commitMaxBallRange = get_parameter("strategy.open_play_pass.commit_max_ball_range").as_double();
+    ctx.config.bounceBackCooldownMs = get_parameter("strategy.open_play_pass.bounce_back_cooldown_ms").as_double();
+    ctx.config.wallPassMinForwardGain = get_parameter("strategy.open_play_pass.wall_pass_min_forward_gain").as_double();
+    ctx.config.maxPassChainWithoutProgress = static_cast<int>(get_parameter("strategy.open_play_pass.max_pass_chain_without_progress").as_int());
+    ctx.config.enableDribbleFallback = get_parameter("strategy.open_play_pass.enable_dribble_fallback").as_bool();
 
     ctx.ball = {data->ball.posToField.x, data->ball.posToField.y};
     ctx.kickerPose = {data->robotPoseToField.x, data->robotPoseToField.y};
     ctx.kickerId = config->playerId;
     ctx.directShotDir = directShotDir;
     ctx.directGoalAngleSpan = directGoalAngleSpan;
+    ctx.isDefensing = isDefensing();
+    ctx.robotBallAngleToField = data->robotBallAngleToField;
+    ctx.hasRobotBallAngle = std::isfinite(data->robotBallAngleToField);
+    ctx.ballRange = std::isfinite(data->ball.range) ? data->ball.range : 10.0;
 
     {
         std::lock_guard<std::mutex> cooperationLock(data->cooperationMutex);
         ctx.currentReceiverId = data->openPlayPass.active ? data->openPlayPass.receiverId : 0;
+        const double msSinceShotBlocked = monotonicElapsedMs(data->openPlayPass.lastShotBlockedAt);
+        ctx.prevShotBlocked =
+            data->openPlayPass.prevShotBlocked ||
+            (std::isfinite(msSinceShotBlocked) && msSinceShotBlocked >= 0.0 && msSinceShotBlocked < 650.0);
+        ctx.prevAction = static_cast<open_play_pass_policy::Action>(data->openPlayPass.action);
+        ctx.timeSinceCommitMs = monotonicElapsedMs(data->openPlayPass.committedAt);
+        ctx.prevDribbleSide = data->openPlayPass.dribbleSide;
+        ctx.lastPasserId = data->openPlayPass.lastPasserId;
+        ctx.msSinceLastPassReceived = monotonicElapsedMs(data->openPlayPass.lastPassReceivedAt);
+        ctx.passChainCount = data->openPlayPass.passChainCount;
+        // Expire stale pass chain after 6 seconds of possession
+        if (ctx.msSinceLastPassReceived > 6000.0) {
+            ctx.passChainCount = 0;
+            ctx.lastPasserId = 0;
+        }
     }
 
     const auto tmSnap = data->snapshotTeamStatuses();
@@ -2162,13 +2225,34 @@ open_play_pass_policy::Decision Brain::evaluateOpenPlayPass(
     const auto decision = open_play_pass_policy::evaluate(ctx);
     {
         std::lock_guard<std::mutex> cooperationLock(data->cooperationMutex);
+        const auto now = monotonicNow();
+        const int nextActionInt = static_cast<int>(decision.action);
+        const bool actionChanged =
+            (nextActionInt != data->openPlayPass.action) ||
+            (decision.action == open_play_pass_policy::Action::Pass &&
+             decision.receiverId != data->openPlayPass.receiverId);
+        // Renew commitment timestamp when switching action OR when a fresh non-held pass evaluation reaffirms the pass
+        if (actionChanged ||
+            data->openPlayPass.committedAt.nanoseconds() <= 0 ||
+            (decision.action == open_play_pass_policy::Action::Pass && !decision.commitmentHeld)) {
+            data->openPlayPass.committedAt = now;
+        }
+        if (decision.shotBlocked) {
+            data->openPlayPass.lastShotBlockedAt = now;
+        }
         data->openPlayPass.active = decision.shouldPass;
+        data->openPlayPass.action = nextActionInt;
+        data->openPlayPass.prevShotBlocked = decision.shotBlocked;
         data->openPlayPass.receiverId = decision.receiverId;
         data->openPlayPass.target = {decision.target.x, decision.target.y, 0.0};
         data->openPlayPass.passDir = decision.passDir;
+        data->openPlayPass.dribbleDir = decision.dribbleDir;
+        data->openPlayPass.dribbleSide = decision.dribbleSide;
+        data->openPlayPass.recommendedPassSpeed = decision.recommendedPassSpeed;
+        data->openPlayPass.recommendedKickMsec = decision.recommendedKickMsec;
         data->openPlayPass.score = decision.score;
         data->openPlayPass.reason = decision.reason != nullptr ? decision.reason : "unknown";
-        data->openPlayPass.updatedAt = monotonicNow();
+        data->openPlayPass.updatedAt = now;
     }
     return decision;
 }
@@ -2539,8 +2623,21 @@ void Brain::updateCostToKick() {
     // Ball-dependent terms are meaningful only after a local or teammate ball
     // position has been validated. Unknown data must not influence strategy.
     if (ballLocationKnown) {
-        cost += data->ball.range;
-        log_(format("ball range cost: %.1f", data->ball.range));
+        double effectiveBallDist = data->ball.range;
+        if (data->ball.range > 0.6 &&
+            std::isfinite(data->ball.posToRobot.x) &&
+            std::isfinite(data->ball.posToRobot.y)) {
+            const auto approachPlan = planRobotPath(
+                data->ball.posToRobot.x, data->ball.posToRobot.y);
+            if (approachPlan.hasPath && std::isfinite(approachPlan.pathLength)) {
+                effectiveBallDist = std::clamp(
+                    approachPlan.pathLength, data->ball.range, data->ball.range * 2.2);
+            } else {
+                effectiveBallDist = data->ball.range + 1.5;
+            }
+        }
+        cost += effectiveBallDist;
+        log_(format("ball path cost: %.1f (direct: %.1f)", effectiveBallDist, data->ball.range));
 
         if (distToObstacle(data->ball.yawToRobot) < 1.5) {
             constexpr double OBSTACLE_COST = 0.5;
@@ -3589,6 +3686,10 @@ void Brain::gameControlCallback(const game_controller_interface::msg::GameContro
         return;
     }
     string gameState = gameStateMap[static_cast<int>(msg.state)];
+    if (gameState != "PLAY") {
+        // Clear any stale set-play flag when returning to INITIAL / READY / SET / END
+        data->isFreekickKickingOff = false;
+    }
     tree->setEntry<string>("gc_game_state", gameState);
     bool isKickOffSide = (msg.kick_off_team == config->teamId); // 我方是否是开球方
     tree->setEntry<bool>("gc_is_kickoff_side", isKickOffSide);
@@ -5789,6 +5890,8 @@ robot_path_planner_policy::PathPlan Brain::planRobotPath(
 
     const double selfRadius = selfRobotCollisionRadius();
     const double minimumRobotDistance = robotObstacleMinimumDistance();
+    const double uprightRadius = std::max(
+        0.15, get_parameter("obstacle_avoidance.upright_robot_radius").as_double());
     std::vector<robot_path_planner_policy::CircleObstacle> obstacles;
     for (const auto &robot : data->getRobots()) {
         if (robot.obstacleSeenCount < confirmFrames) continue;
@@ -5809,17 +5912,191 @@ robot_path_planner_policy::PathPlan Brain::planRobotPath(
         obstacles.push_back({{center.x, center.y}, radius});
     }
 
+    // 2. Fuse live UDP teammates (current + 0.5s dynamic velocity projection + reciprocal right-of-way)
+    const double maxObstacleRange = std::max(uprightDistance, fallenDistance) + 1.0;
+    const double tmProjectionSecs = std::clamp(
+        get_parameter("obstacle_avoidance.teammate_projection_secs").as_double(), 0.0, 1.0);
+    const auto tmSnap = data->snapshotTeamStatuses();
+    const int numPlayers = std::clamp(config->numOfPlayers, 1, HL_MAX_NUM_PLAYERS);
+    const auto toPolicySlot = [](AssistSlot slot) -> assist_strategy_policy::Slot {
+        switch (slot) {
+        case AssistSlot::COVER_MID: return assist_strategy_policy::COVER_MID;
+        case AssistSlot::SHADOW_SUPPORT: return assist_strategy_policy::SHADOW_SUPPORT;
+        case AssistSlot::ANCHOR_COVER: return assist_strategy_policy::ANCHOR_COVER;
+        case AssistSlot::WIDE_OUTLET: return assist_strategy_policy::WIDE_OUTLET;
+        default: return static_cast<assist_strategy_policy::Slot>(0);
+        }
+    };
+    const auto myPolicySlot = toPolicySlot(data->tmMyAssistSlot);
+    const bool myYielding = data->tmAssistPhase == AssistPhase::YIELD_LANE;
+    const bool myIsLead = tree && tree->getEntry<bool>("is_lead");
+    for (int idx = 0; idx < numPlayers; ++idx) {
+        const int tmId = idx + 1;
+        if (tmId == config->playerId) continue;
+        if (data->penalty[idx] != PENALTY_NONE) continue;
+        const auto &tm = tmSnap[static_cast<std::size_t>(idx)];
+        if (!tm.isAlive) continue;
+        if (monotonicElapsedMs(tm.timeLastCom) > 1500.0) continue;
+        if (!std::isfinite(tm.robotPoseToField.x) || !std::isfinite(tm.robotPoseToField.y)) continue;
+        const Pose2D tmRobot = data->field2robot(tm.robotPoseToField);
+        const double d = std::hypot(tmRobot.x, tmRobot.y);
+        if (!std::isfinite(d) || d <= minimumRobotDistance || d > maxObstacleRange) continue;
+
+        // Reciprocal priority: yield extra margin when the teammate is lead or has right-of-way.
+        const auto tmPolicySlot = toPolicySlot(data->tmAssistSlots[static_cast<std::size_t>(idx)]);
+        const bool tmHasPriority =
+            (tm.isLead && !myIsLead) ||
+            (!myIsLead && assist_strategy_policy::teammateHasRightOfWay(
+                myPolicySlot, myYielding, config->playerId,
+                tmPolicySlot, false, tmId));
+        const double tmRadius = uprightRadius + selfRadius + (tmHasPriority ? 0.10 : 0.0);
+
+        bool alreadySeen = false;
+        for (const auto &obs : obstacles) {
+            if (std::hypot(obs.center.x - tmRobot.x, obs.center.y - tmRobot.y) < 0.55) {
+                alreadySeen = true;
+                break;
+            }
+        }
+        if (!alreadySeen) {
+            obstacles.push_back({{tmRobot.x, tmRobot.y}, tmRadius});
+        }
+
+        // Dynamic velocity projection (0.5 s ahead) when teammate is moving noticeably
+        if (tmProjectionSecs > 0.01 &&
+            std::isfinite(tm.robotVelXToField) && std::isfinite(tm.robotVelYToField) &&
+            std::hypot(tm.robotVelXToField, tm.robotVelYToField) > 0.15) {
+            const auto projectedField = robot_path_planner_policy::projectDynamicObstacle(
+                {tm.robotPoseToField.x, tm.robotPoseToField.y},
+                {tm.robotVelXToField, tm.robotVelYToField},
+                tmRadius,
+                tmProjectionSecs,
+                0.65);
+            const Pose2D projRobot = data->field2robot({projectedField.center.x, projectedField.center.y, 0.0});
+            const double dProj = std::hypot(projRobot.x, projRobot.y);
+            if (std::isfinite(dProj) && dProj > minimumRobotDistance && dProj <= maxObstacleRange &&
+                std::hypot(projRobot.x - tmRobot.x, projRobot.y - tmRobot.y) > 0.12) {
+                obstacles.push_back({{projRobot.x, projRobot.y}, tmRadius * 0.92});
+            }
+        }
+    }
+
+    // 3. Static goalposts + own goal area exclusion for field players (do not crowd goalkeeper)
+    const auto &fd = config->fieldDimensions;
+    const bool poseCalibrated = tree && tree->getEntry<bool>("odom_calibrated");
+    if (poseCalibrated && fd.length > 1.0 && fd.goalWidth > 0.5) {
+        const double gx = fd.length / 2.0;
+        const double gy = fd.goalWidth / 2.0;
+        const std::array<Pose2D, 4> posts = {
+            Pose2D{gx, gy, 0.0},
+            Pose2D{gx, -gy, 0.0},
+            Pose2D{-gx, gy, 0.0},
+            Pose2D{-gx, -gy, 0.0},
+        };
+        for (const auto &postField : posts) {
+            const Pose2D postRobot = data->field2robot(postField);
+            const double d = std::hypot(postRobot.x, postRobot.y);
+            if (std::isfinite(d) && d > 0.25 && d <= maxObstacleRange) {
+                obstacles.push_back({{postRobot.x, postRobot.y}, 0.22 + selfRadius});
+            }
+        }
+
+        const bool enableOwnGoalArea =
+            get_parameter("obstacle_avoidance.enable_own_goal_area_exclusion").as_bool();
+        const bool isFieldPlayer = config->playerRole != "goal_keeper";
+        const bool ballKnownForArea = tree && tree->getEntry<bool>("ball_location_known");
+        const bool ballInOwnGoalArea =
+            ballKnownForArea &&
+            data->ball.posToField.x < (-gx + fd.goalAreaLength + 0.35) &&
+            std::fabs(data->ball.posToField.y) < (fd.goalAreaWidth * 0.5 + 0.35);
+        if (enableOwnGoalArea && isFieldPlayer && !ballInOwnGoalArea &&
+            fd.goalAreaLength > 0.25 && fd.goalAreaWidth > 0.5) {
+            const auto areaCircles = robot_path_planner_policy::buildOwnGoalAreaFieldObstacles(
+                fd.length, fd.goalAreaLength, fd.goalAreaWidth, selfRadius);
+            for (const auto &circle : areaCircles) {
+                const Pose2D cRobot = data->field2robot({circle.center.x, circle.center.y, 0.0});
+                const double d = std::hypot(cRobot.x, cRobot.y);
+                if (std::isfinite(d) && d > minimumRobotDistance && d <= maxObstacleRange + circle.radius) {
+                    obstacles.push_back({{cRobot.x, cRobot.y}, circle.radius});
+                }
+            }
+        }
+    }
+
+    // 4. Temporary ball obstacle when navigating around the ball (prevents accidental own-goals)
+    const bool enableBallObs = get_parameter("obstacle_avoidance.enable_ball_obstacle").as_bool();
+    const bool ballKnown = tree && tree->getEntry<bool>("ball_location_known");
+    if (enableBallObs && ballKnown &&
+        std::isfinite(data->ball.posToRobot.x) && std::isfinite(data->ball.posToRobot.y)) {
+        const double ballDistToGoal = std::hypot(
+            goalX - data->ball.posToRobot.x, goalY - data->ball.posToRobot.y);
+        if (ballDistToGoal > 0.35 && data->ball.range > 0.25 && data->ball.range < 2.5) {
+            const double ballRad = std::max(
+                0.15, get_parameter("obstacle_avoidance.ball_obstacle_radius").as_double());
+            obstacles.push_back({
+                {data->ball.posToRobot.x, data->ball.posToRobot.y},
+                ballRad + selfRadius * 0.45,
+            });
+        }
+    }
+
+    // 5. Rule-based exclusion zones (opponent set-play radius & opponent kickoff center circle)
+    if (tree && poseCalibrated) {
+        const bool oppSetPlay =
+            tree->getEntry<string>("gc_game_sub_state_type") == "FREE_KICK" &&
+            !tree->getEntry<bool>("gc_is_sub_state_kickoff_side");
+        if (oppSetPlay && ballKnown &&
+            std::isfinite(data->ball.posToRobot.x) && std::isfinite(data->ball.posToRobot.y)) {
+            const double exclRadius = fd.length < 10.0 ? 0.75 : 1.0;
+            obstacles.push_back({
+                {data->ball.posToRobot.x, data->ball.posToRobot.y},
+                exclRadius + selfRadius * 0.5,
+            });
+        }
+        if (tree->getEntry<bool>("wait_for_opponent_kickoff")) {
+            const Pose2D centerRobot = data->field2robot({0.0, 0.0, 0.0});
+            const double d = std::hypot(centerRobot.x, centerRobot.y);
+            if (std::isfinite(d) && d <= maxObstacleRange + fd.circleRadius) {
+                obstacles.push_back({
+                    {centerRobot.x, centerRobot.y},
+                    fd.circleRadius + 0.15 + selfRadius * 0.5,
+                });
+            }
+        }
+    }
+
     const double switchPenalty = std::max(
         0.0, get_parameter("obstacle_avoidance.robot_avoidance_switch_penalty").as_double());
-    return robot_path_planner_policy::planPath(
-        {goalX, goalY},
-        obstacles,
-        extraClearance,
-        previousSide,
-        preferPreviousSide,
-        switchPenalty,
-        0.25,
-        hardLockPreviousSide);
+    robot_path_planner_policy::PlanOptions opts{};
+    opts.extraClearance = extraClearance;
+    opts.previousSide = previousSide;
+    opts.lockPreviousSide = preferPreviousSide;
+    opts.switchPenalty = switchPenalty;
+    opts.initialTurnPenalty = 0.25;
+    opts.hardLockPreviousSide = hardLockPreviousSide;
+    opts.projectBlockedGoal = true;
+    if (poseCalibrated && fd.length > 1.0 && fd.width > 1.0 &&
+        std::isfinite(data->robotPoseToField.x) &&
+        std::isfinite(data->robotPoseToField.y) &&
+        std::isfinite(data->robotPoseToField.theta)) {
+        opts.fieldBounds = {
+            true,
+            data->robotPoseToField.x,
+            data->robotPoseToField.y,
+            data->robotPoseToField.theta,
+            fd.length / 2.0,
+            fd.width / 2.0,
+            std::max(0.35, selfRadius + 0.10),
+        };
+    }
+    opts.kinematics = {
+        true,
+        std::max(0.3, config->vxLimit),
+        std::max(0.2, config->vyLimit),
+        std::max(0.2, std::abs(config->vxMin)),
+        0.20,
+    };
+    return robot_path_planner_policy::planPathWithOptions({goalX, goalY}, obstacles, opts);
 }
 
 bool Brain::findFallenRobotOnPath(
@@ -6089,6 +6366,29 @@ double Brain::calcAvoidDir(double startAngle, double safeDist) {
     bool rightFound = res[2] > 0.5;
     double angleLeft = res[1];
     double angleRight = res[3];
+    // Near touchlines/goal-lines, never step out of bounds when an inward avoidance side is available.
+    const auto &fd = config->fieldDimensions;
+    const bool poseCalibrated = tree && tree->getEntry<bool>("odom_calibrated");
+    if (poseCalibrated && fd.length > 1.0 && fd.width > 1.0 &&
+        std::isfinite(data->robotPoseToField.x) &&
+        std::isfinite(data->robotPoseToField.y) &&
+        std::isfinite(data->robotPoseToField.theta)) {
+        const double xLim = std::max(0.5, fd.length / 2.0 - 0.30);
+        const double yLim = std::max(0.5, fd.width / 2.0 - 0.30);
+        auto staysInField = [&](double relAngle) -> bool {
+            const double fieldAng = data->robotPoseToField.theta + relAngle;
+            const double fx = data->robotPoseToField.x + 0.90 * std::cos(fieldAng);
+            const double fy = data->robotPoseToField.y + 0.90 * std::sin(fieldAng);
+            return std::fabs(fx) <= xLim && std::fabs(fy) <= yLim;
+        };
+        const bool leftInField = leftFound && staysInField(angleLeft);
+        const bool rightInField = rightFound && staysInField(angleRight);
+        if (leftInField && !rightInField) {
+            rightFound = false;
+        } else if (rightInField && !leftInField) {
+            leftFound = false;
+        }
+    }
     double determinedAngle = 0.0;
     if (leftFound && rightFound) {
         const double leftOffset = std::fabs(toPInPI(angleLeft - startAngle));

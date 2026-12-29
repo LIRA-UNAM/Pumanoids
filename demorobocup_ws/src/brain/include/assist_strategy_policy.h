@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <vector>
 
 namespace assist_strategy_policy {
 
@@ -276,8 +277,90 @@ inline Point nearestSeparatedTarget(
     return best;
 }
 
+inline double pointToSegmentDistance(const Point &point,
+                                     const Point &start,
+                                     const Point &end)
+{
+    const Point seg = end - start;
+    const double lenSq = seg.x * seg.x + seg.y * seg.y;
+    if (lenSq < 1e-9) return norm(point - start);
+    const Point rel = point - start;
+    const double t = std::clamp((rel.x * seg.x + rel.y * seg.y) / lenSq, 0.0, 1.0);
+    return norm(point - (start + seg * t));
+}
+
+inline double passLaneClearanceFromOpponents(
+    const Point &ball,
+    const Point &candidate,
+    const std::vector<Point> &opponents)
+{
+    double best = 4.0;
+    for (const auto &opp : opponents) {
+        if (!std::isfinite(opp.x) || !std::isfinite(opp.y)) continue;
+        best = std::min(best, pointToSegmentDistance(opp, ball, candidate));
+    }
+    return best;
+}
+
+inline double nearestOpponentClearance(
+    const Point &candidate,
+    const std::vector<Point> &opponents)
+{
+    double best = 4.0;
+    for (const auto &opp : opponents) {
+        if (!std::isfinite(opp.x) || !std::isfinite(opp.y)) continue;
+        best = std::min(best, norm(candidate - opp));
+    }
+    return best;
+}
+
+// Active receiver unmarking: shifts SHADOW_SUPPORT / WIDE_OUTLET locally within
+// +/-0.8 m to open a clean pass lane from the ball while preserving slot spacing.
+inline Point unmarkSupportTarget(
+    const Point &nominal,
+    const Point &ball,
+    const std::vector<Point> &opponents,
+    const std::array<Point, 4> &placed,
+    std::size_t placedCount,
+    double spacing,
+    const Field &field)
+{
+    const Point base = nearestSeparatedTarget(nominal, placed, placedCount, spacing, field);
+    if (opponents.empty()) return base;
+
+    const double baseLane = passLaneClearanceFromOpponents(ball, base, opponents);
+    const double baseOpp = nearestOpponentClearance(base, opponents);
+    if (baseLane >= 1.1 && baseOpp >= 1.1) return base;
+
+    Point best = base;
+    double bestScore =
+        1.4 * std::min(baseLane, 2.5) +
+        1.0 * std::min(baseOpp, 2.5);
+
+    for (double dx : {-0.8, -0.4, 0.0, 0.4, 0.8}) {
+        for (double dy : {-0.8, -0.4, 0.0, 0.4, 0.8}) {
+            if (dx == 0.0 && dy == 0.0) continue;
+            Point cand = clampToAssistField({base.x + dx, base.y + dy}, field);
+            if (!clearsPlacedTargets(cand, placed, placedCount, spacing)) continue;
+            const double lane = passLaneClearanceFromOpponents(ball, cand, opponents);
+            const double opp = nearestOpponentClearance(cand, opponents);
+            const double shift = norm(cand - base);
+            const double score =
+                1.4 * std::min(lane, 2.5) +
+                1.0 * std::min(opp, 2.5) -
+                0.5 * shift;
+            if (score > bestScore + 1e-6) {
+                bestScore = score;
+                best = cand;
+            }
+        }
+    }
+    return best;
+}
+
 inline Targets calculateTargets(std::size_t assistCount, const Point &ball,
-                                int shadowSide, const Field &field)
+                                int shadowSide, const Field &field,
+                                const std::vector<Point> &opponents)
 {
     Targets targets{};
     targets[COVER_MID] = rawSlotTarget(
@@ -294,18 +377,26 @@ inline Targets calculateTargets(std::size_t assistCount, const Point &ball,
     std::array<Point, 4> placed{};
     std::size_t placedCount = 0;
     const double spacing = minimumSlotSpacing(field);
-    auto place = [&](Slot slot) {
-        targets[slot] = nearestSeparatedTarget(
-            targets[slot], placed, placedCount, spacing, field);
+    auto place = [&](Slot slot, bool allowUnmark) {
+        targets[slot] = allowUnmark
+            ? unmarkSupportTarget(targets[slot], ball, opponents, placed, placedCount, spacing, field)
+            : nearestSeparatedTarget(targets[slot], placed, placedCount, spacing, field);
         placed[placedCount++] = targets[slot];
     };
 
-    // Keep the deep anchor stable. Dynamic roles absorb any required offset.
-    if (assistCount >= 3) place(ANCHOR_COVER);
-    if (assistCount >= 2) place(SHADOW_SUPPORT);
-    place(COVER_MID);
-    if (assistCount >= 4) place(WIDE_OUTLET);
+    // Keep the deep anchor stable. Dynamic support slots actively unmark from defenders.
+    if (assistCount >= 3) place(ANCHOR_COVER, false);
+    if (assistCount >= 2) place(SHADOW_SUPPORT, true);
+    place(COVER_MID, false);
+    if (assistCount >= 4) place(WIDE_OUTLET, true);
     return targets;
+}
+
+inline Targets calculateTargets(std::size_t assistCount, const Point &ball,
+                                int shadowSide, const Field &field)
+{
+    static const std::vector<Point> kNoOpponents{};
+    return calculateTargets(assistCount, ball, shadowSide, field, kNoOpponents);
 }
 
 inline int selectShadowSide(int currentSide, int preferredSide,
