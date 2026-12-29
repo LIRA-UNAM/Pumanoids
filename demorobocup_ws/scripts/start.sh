@@ -22,6 +22,7 @@ GC_PORT="3838"
 GC_WHITELIST=""
 GC_WHITELIST_IPS=""
 BRAIN_ARGS=()
+FIELD_ARGS=()
 RAW_ARGS=("$@")
 
 for arg in "$@"; do
@@ -58,6 +59,9 @@ for arg in "$@"; do
       ;;
     robot_type:=*)
       ROBOT_TYPE="${arg#*=}"
+      ;;
+    scenario:=*|world:=*|field_type:=*)
+      FIELD_ARGS+=("$arg")
       ;;
     save_data:=*)
       SAVE_DATA="${arg#*=}"
@@ -165,6 +169,7 @@ if [[ -n "$ROBOTS_CSV" || -n "$ROSTER_FILE" ]]; then
   ENABLE_BRAIN_STR=$([[ "$ENABLE_BRAIN" -eq 1 ]] && echo "true" || echo "false")
   ENABLE_GC_STR=$([[ "$ENABLE_GC" -eq 1 ]] && echo "true" || echo "false")
   MATCH_LAUNCH_ARGS=(
+    "${FIELD_ARGS[@]}"
     "robot_type:=${ROBOT_TYPE}"
     "enable_vision:=${ENABLE_VISION_STR}" "enable_brain:=${ENABLE_BRAIN_STR}"
     "enable_gc:=${ENABLE_GC_STR}" "enable_com:=true"
@@ -200,7 +205,7 @@ if [[ "$ENABLE_BRAIN" -eq 1 ]]; then
   echo "[START BRAIN (SIM)] (use_mujoco_localization=${USE_MUJOCO_LOC})"
   nohup ros2 launch brain launch.py sim:=true \
     "robot_name:=${ROBOT_NAME}" "robot_type:=${ROBOT_TYPE}" \
-    "use_mujoco_localization:=${USE_MUJOCO_LOC}" "${BRAIN_ARGS[@]}" \
+    "use_mujoco_localization:=${USE_MUJOCO_LOC}" "${FIELD_ARGS[@]}" "${BRAIN_ARGS[@]}" \
     > brain.log 2>&1 &
 fi
 

@@ -119,10 +119,10 @@ export FASTRTPS_DEFAULT_PROFILES_FILE="/path/to/PumaSim/ros2_ws/config/fastdds_l
 export FASTDDS_DEFAULT_PROFILES_FILE="$FASTRTPS_DEFAULT_PROFILES_FILE"
 ```
 
-Start the matching Pumanoids configuration from Section 4, for example `single_t1`:
+Start Pumanoids with the same scenario as PumaSim. For example, for `single_t1`:
 
 ```bash
-./scripts/start.sh --sim robot_name:=blue_1 robot_type:=t1 \
+./scripts/start.sh --sim scenario:=single_t1 robot_name:=blue_1 robot_type:=t1 \
   team_id:=70 player_id:=1 role:=striker pos:=left number_of_players:=1
 ```
 
@@ -143,12 +143,41 @@ Pumanoids `./scripts/start.sh --sim ...` command in **Terminal 2**:
 
 | Scenario | PumaSim `--config` (Terminal 1) | Pumanoids command (Terminal 2) |
 | --- | --- | --- |
-| **T1 solo** | `single_t1` | `./scripts/start.sh --sim robot_name:=blue_1 robot_type:=t1 team_id:=70 player_id:=1 role:=striker pos:=left number_of_players:=1` |
-| **K1 solo** | `single_k1` | `./scripts/start.sh --sim robot_name:=blue_1 robot_type:=k1 team_id:=70 player_id:=1 role:=striker pos:=left number_of_players:=1` |
-| **T1 1v1** | `t1_vs_t1_1v1` | `./scripts/start.sh --sim 'robots:=blue_1:70:1:striker:left,red_1:71:1:striker:left' robot_type:=t1 use_mujoco_localization:=true` |
-| **K1 1v1** | `k1_vs_k1_1v1` | `./scripts/start.sh --sim 'robots:=blue_1:70:1:striker:left,red_1:71:1:striker:left' robot_type:=k1 use_mujoco_localization:=true` |
-| **T1 5v5** | `t1_vs_t1` or `match_5v5` | `./scripts/start.sh --sim 'robots:=blue_1,blue_2,blue_3,blue_4,blue_5,red_1,red_2,red_3,red_4,red_5' robot_type:=t1 use_mujoco_localization:=true` |
-| **K1 5v5** | `k1_vs_k1` | `./scripts/start.sh --sim 'robots:=blue_1,blue_2,blue_3,blue_4,blue_5,red_1,red_2,red_3,red_4,red_5' robot_type:=k1 use_mujoco_localization:=true` |
+| **T1 solo** | `single_t1` | `./scripts/start.sh --sim scenario:=single_t1 robot_name:=blue_1 robot_type:=t1 team_id:=70 player_id:=1 role:=striker pos:=left number_of_players:=1` |
+| **K1 solo** | `single_k1` | `./scripts/start.sh --sim scenario:=single_k1 robot_name:=blue_1 robot_type:=k1 team_id:=70 player_id:=1 role:=striker pos:=left number_of_players:=1` |
+| **T1 1v1** | `t1_vs_t1_1v1` | `./scripts/start.sh --sim scenario:=t1_vs_t1_1v1 'robots:=blue_1:70:1:striker:left,red_1:71:1:striker:left' robot_type:=t1 use_mujoco_localization:=true` |
+| **K1 1v1** | `k1_vs_k1_1v1` | `./scripts/start.sh --sim scenario:=k1_vs_k1_1v1 'robots:=blue_1:70:1:striker:left,red_1:71:1:striker:left' robot_type:=k1 use_mujoco_localization:=true` |
+| **T1 5v5** | `t1_vs_t1` or `match_5v5` | `./scripts/start.sh --sim scenario:=t1_vs_t1 'robots:=blue_1,blue_2,blue_3,blue_4,blue_5,red_1,red_2,red_3,red_4,red_5' robot_type:=t1 use_mujoco_localization:=true` |
+| **K1 5v5** | `k1_vs_k1` | `./scripts/start.sh --sim scenario:=k1_vs_k1 'robots:=blue_1,blue_2,blue_3,blue_4,blue_5,red_1,red_2,red_3,red_4,red_5' robot_type:=k1 use_mujoco_localization:=true` |
+
+### Field selection
+
+Pass `scenario:=` with the same bundled name or absolute YAML path as
+PumaSim `--config`. Set `PUMASIM_ROOT` for a checkout outside the default
+sibling directory. The launch reads the YAML `world` and sets the same
+`game.field_type` for all players and the same dimensions for the supervisor.
+When using PumaSim `--world`, also pass `world:=` to the demo.
+
+| PumaSim world | Brain field type | Length × width | Sideline Y |
+| --- | --- | --- | --- |
+| `robocup_kid_2026` | `kid_size` | 9 × 6 m | ±3.25 m |
+| `robocup_msl_2026` | `adult_size` | 14 × 9 m | ±4.75 m |
+| `robocup_large_2026` | `robo_league` | 22 × 14 m | ±7.25 m |
+
+The K1 profile defaults to S and T1 defaults to M. With no scenario or world,
+`field_type:=` selects a field directly. A conflicting field type raises a
+launch error. A mixed roster defaults to M. For example, to use T1 on S,
+
+```bash
+# Terminal 1
+uv run --locked --no-sync pumanoids-sim run --config single_t1 --world robocup_kid_2026 --ros2
+# Terminal 2
+./scripts/start.sh --sim scenario:=single_t1 world:=robocup_kid_2026 robot_type:=t1
+```
+
+The field presets follow the [2026 HSL rules](https://github.com/RoboCup-HumanoidSoccerLeague/HSL-Rules/blob/rules-2026-v1.1.1/rules/environment.tex#L70-L193).
+The brain uses the outer boundaries for play and the painted centerlines for
+localization. The default field for each model is a simulation choice.
 
 CSV fields in `robots:=...` use `name:team_id:player_id:role:pos:robot_type`.
 For bare names (`blue_1..5,red_1..5`), `blue_*` defaults to team `70` and

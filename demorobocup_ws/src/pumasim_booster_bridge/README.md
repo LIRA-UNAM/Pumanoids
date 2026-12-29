@@ -7,7 +7,7 @@ commands, scenario pairings, localization and Rerun.
 
 ## Responsibility Split
 
-- **PumaSim (`full_ros2topic`)** exposes only generic simulator interfaces:
+- **PumaSim (`restructuring_world`)** exposes only generic simulator interfaces:
   - `/clock` (`rosgraph_msgs/msg/Clock`)
   - `/<robot>/ground_truth/odom` (`nav_msgs/msg/Odometry`)
   - `/<robot>/odom` (`nav_msgs/msg/Odometry`)
@@ -71,6 +71,11 @@ ros2 topic pub --once /LocoApiTopicReq booster_msgs/msg/RpcReqMsg \
 ```
 
 ### Combined robot & match launch behavior
+
+Use `scenario:=single_k1` or `scenario:=/absolute/path/to/match.yaml` to read the
+same world as PumaSim. For a simulator `--world` override, set `world:=` to
+the same name. The match launch applies the resolved field to every brain and
+the supervisor. See the [scenario and field examples](../../SIMULATION.md#field-selection).
 
 - `robocup_demo_robot.launch.py` (`enable_bridge`, `enable_vision`, `enable_brain`, `namespaced`, `use_mujoco_localization`) maps camera, odometry, Booster RPCs, and TF either at root (`namespaced:=false`) or under `/<robot>/booster` (`namespaced:=true`). When `robocup_demo_robot.launch.py` launches `brain_<robot>`, it sets `rerunLog.enable_file=false` and `rerunLog.enable_tcp=false` (use single-robot `./scripts/start.sh --sim` / `brain/launch/launch.py sim:=true` for Rerun).
 - `robocup_demo_match.launch.py` launches 1 shared `game_controller_node`, 1 `booster_bridge` (`single_process:=true layout:=namespaced`), 1 `match_supervisor` reading `/robocup/game_controller` to update PumaSim `/<robot>/set_field_flip` and sideline `/<robot>/set_pose`, and N isolated `vision`/`brain` instances communicating over UDP `SO_REUSEPORT`.

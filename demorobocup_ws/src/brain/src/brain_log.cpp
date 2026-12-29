@@ -102,37 +102,34 @@ void BrainLog::logStatics()
         }));
     }
 
-    // draw center circle
-    vector<rerun::Vec2D> circle = {{fd.circleRadius, 0}};
-    for (int i = 0; i < 360; i++)
-    {
-        double r = fd.circleRadius;
-        double theta = (i + 1) * M_PI / 180;
-        circle.push_back(rerun::Vec2D{r * cos(theta), r * sin(theta)});
+    // Draw the center circle, penalty marks and corner arcs at their paint axes.
+    const auto paint = fd.lineCenters();
+    const auto drawArc = [&](double x, double y, double radius, double start, double span) {
+        vector<rerun::Vec2D> points;
+        for (int i = 0; i <= 64; ++i) {
+            const double theta = start + span * i / 64;
+            points.push_back({x + radius * cos(theta), y + radius * sin(theta)});
+        }
+        mapLines.push_back(rerun::LineStrip2D(points));
+    };
+    drawArc(0, 0, paint.circleRadius, 0, 2 * M_PI);
+    for (int side : {-1, 1}) {
+        drawArc(side * (fd.length / 2 - fd.penaltyDist), 0, fd.markDiameter / 2, 0, 2 * M_PI);
+        if (fd.cornerArcRadius > 0) {
+            for (int lateral : {-1, 1}) {
+                const double start = atan2(-lateral, -side) - M_PI / 4;
+                drawArc(side * fd.length / 2, lateral * fd.width / 2,
+                        fd.cornerArcRadius - fd.lineWidth / 2, start, M_PI / 2);
+            }
+        }
+        const double x = side * paint.length / 2;
+        const double back = x + side * fd.goalDepth;
+        mapLines.push_back(rerun::LineStrip2D({
+            {x, fd.goalWidth / 2}, {back, fd.goalWidth / 2},
+            {back, -fd.goalWidth / 2}, {x, -fd.goalWidth / 2},
+        }));
     }
-    mapLines.push_back(rerun::LineStrip2D(circle));
 
-    // draw penalty points
-    mapLines.push_back(rerun::LineStrip2D({{fd.length / 2 - fd.penaltyDist - 0.2, 0}, {fd.length / 2 - fd.penaltyDist + 0.2, 0}}));
-    mapLines.push_back(rerun::LineStrip2D({{fd.length / 2 - fd.penaltyDist, -0.2}, {fd.length / 2 - fd.penaltyDist, 0.2}}));
-    mapLines.push_back(rerun::LineStrip2D({{-fd.length / 2 + fd.penaltyDist - 0.2, 0}, {-fd.length / 2 + fd.penaltyDist + 0.2, 0}}));
-    mapLines.push_back(rerun::LineStrip2D({{-fd.length / 2 + fd.penaltyDist, -0.2}, {-fd.length / 2 + fd.penaltyDist, 0.2}}));
-
-    // draw goals 
-    mapLines.push_back(rerun::LineStrip2D({
-        {fd.length / 2, fd.goalWidth / 2}, 
-        {fd.length / 2 + 1.0, fd.goalWidth / 2}, 
-        {fd.length / 2 + 1.0, -fd.goalWidth / 2}, 
-        {fd.length / 2, -fd.goalWidth / 2}, 
-    }));
-    mapLines.push_back(rerun::LineStrip2D({
-        {-fd.length / 2, fd.goalWidth / 2}, 
-        {-fd.length / 2 - 1.0, fd.goalWidth / 2}, 
-        {-fd.length / 2 - 1.0, -fd.goalWidth / 2}, 
-        {-fd.length / 2, -fd.goalWidth / 2}, 
-    }));
-
-    
     log(
         "field/mapLines",
         rerun::LineStrips2D(mapLines)

@@ -678,9 +678,22 @@ class BoosterTranslatorCore:
         # reenviará automáticamente a ``/<robot>/skill_command`` con status 0.
         if skill_name not in self._available_skills:
             return BoosterRpcResult(BoosterRpcResponse(RPC_STATUS_SERVER_REFUSED))
+        params = dict(body_data)
+        if (
+            skill_name == "visual_kick"
+            and params.get("start") is not False
+            and self._latest_kick_reference is not None
+        ):
+            params.setdefault(
+                "goal_robot",
+                [
+                    self._latest_kick_reference.goal_x,
+                    self._latest_kick_reference.goal_y,
+                ],
+            )
         return BoosterRpcResult(
             BoosterRpcResponse(RPC_STATUS_SUCCESS),
-            skill_command=(skill_name, dict(body_data)),
+            skill_command=(skill_name, params),
         )
 
     def _change_mode(self, body: dict[str, Any]) -> BoosterRpcResult:

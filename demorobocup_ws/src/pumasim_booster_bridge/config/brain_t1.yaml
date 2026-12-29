@@ -27,6 +27,7 @@ brain_node:
         vtheta_limit: 1.0
       open_play_pass:
         enable: true
+        allow_visual_kick: false
         min_distance: 1.6
         max_distance: 6.0
         lead_distance: 0.35
@@ -46,8 +47,15 @@ brain_node:
       depth_image_topic: "/boostercamera/head/depth"
       cam_pixel_width: 640.0
       cam_pixel_height: 480.0
-      cam_fov_x: 62.0
-      cam_fov_y: 48.0
+      # Original demo placeholder FOV (commented out because it did not match
+      # the calibrated physical Booster T1 camera in PumaSim):
+      # cam_fov_x: 62.0
+      # cam_fov_y: 48.0
+      # Calibrated Booster T1 FOV derived from T1_CAMERA_MATRIX (calibrated at
+      # 960x720, scaled to 640x480 -> fx=349.537, fy=467.290 in vision_t1.yaml):
+      # 2*atan(320/349.537) = 84.9 deg, 2*atan(240/467.290) = 54.4 deg.
+      cam_fov_x: 84.9
+      cam_fov_y: 54.4
     goalkeeper:
       engine: "v2"
       mode: "attack"

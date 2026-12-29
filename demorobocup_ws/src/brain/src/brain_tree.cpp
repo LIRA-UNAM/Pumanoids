@@ -1838,6 +1838,53 @@ NodeStatus Assist::tick() {
         return NodeStatus::SUCCESS;
     }
 
+    cooperationLock.unlock();
+
+    // Open-play pass reception: if the live leader is actively signaling an
+    // open-play pass to us, hold/move into the signaled reception pocket while
+    // facing the ball instead of retreating into defensive cover.
+    {
+        const auto tmSnap = brain->data->snapshotTeamStatuses();
+        const int numPlayers = std::clamp(brain->config->numOfPlayers, 1, HL_MAX_NUM_PLAYERS);
+        for (int idx = 0; idx < numPlayers; ++idx) {
+            if (idx + 1 == brain->config->playerId) continue;
+            const auto &tm = tmSnap[static_cast<std::size_t>(idx)];
+            if (!tm.isAlive || !tm.isLead || tm.passReceiverId != brain->config->playerId) {
+                continue;
+            }
+            if (!std::isfinite(tm.passTargetX) || !std::isfinite(tm.passTargetY)) {
+                continue;
+            }
+            const Point refBall = brain->tree->getEntry<bool>("ball_location_known")
+                ? brain->data->ball.posToField
+                : tm.ballPosToField;
+            const double rx = cap(tm.passTargetX, fd.length / 2.0 - 0.5, -fd.length / 2.0 + 0.5);
+            const double ry = cap(tm.passTargetY, fd.width / 2.0 - 0.5, -fd.width / 2.0 + 0.5);
+            const double faceBall = std::atan2(refBall.y - robotPose.y, refBall.x - robotPose.x);
+            const double dist = std::hypot(rx - robotPose.x, ry - robotPose.y);
+            const double angErr = std::fabs(toPInPI(faceBall - robotPose.theta));
+            if (dist < std::max(distTolerance, 0.45) && angErr < std::max(thetaTolerance, 0.25)) {
+                brain->client->setVelocity(0.0, 0.0, 0.0);
+                return NodeStatus::SUCCESS;
+            }
+            if (dist < std::max(distTolerance, 0.45)) {
+                const double turnDir = toPInPI(faceBall - robotPose.theta);
+                brain->client->setVelocity(
+                    0.0, 0.0,
+                    cap(turnDir * 1.8, brain->config->vthetaLimit, -brain->config->vthetaLimit),
+                    false, false, false);
+                return NodeStatus::SUCCESS;
+            }
+            brain->client->moveToPoseOnField3(
+                rx, ry, faceBall,
+                1.5, 0.6, vxLimit, vyLimit, brain->config->vthetaLimit,
+                0.25, 0.25, std::max(thetaTolerance, 0.22), avoidObstacle);
+            return NodeStatus::SUCCESS;
+        }
+    }
+
+    cooperationLock.lock();
+
     if (!brain->data->tmAssistTargetValid ||
         brain->data->tmMyAssistSlot == AssistSlot::UNASSIGNED) {
         cooperationLock.unlock();
@@ -2598,12 +2645,15 @@ NodeStatus StrikerDecide::tick() {
         std::lock_guard<std::mutex> cooperationLock(brain->data->cooperationMutex);
         openPlayPassActive = brain->data->openPlayPass.active;
     }
+    const bool allowVisualKickForPass =
+        brain->get_parameter("strategy.open_play_pass.allow_visual_kick").as_bool();
+    const bool visualKickAllowedForPass = !openPlayPassActive || allowVisualKickForPass;
     const bool freeKickExecActive = brain->isFreeKickExecutionActive();
     const bool freeKickPlannedActor = brain->isFreeKickPlannedActor();
     const bool fallenInVisualKickZone = brain->hasFallenRobotInVisualKickZone();
     const bool nearBallVisualKick =
         enableAutoVisualKick &&
-        !openPlayPassActive &&
+        visualKickAllowedForPass &&
         !fallenInVisualKickZone &&
         freekick_policy::visualKickContextAllowed(
             freeKickExecActive, freeKickPlannedActor, true) &&
@@ -2630,7 +2680,7 @@ NodeStatus StrikerDecide::tick() {
     }
     else if (
         enableAutoVisualKick &&
-        !openPlayPassActive &&
+        visualKickAllowedForPass &&
         !fallenInVisualKickZone &&
         freekick_policy::visualKickContextAllowed(
             freeKickExecActive, freeKickPlannedActor,
@@ -3090,6 +3140,10 @@ NodeStatus Kick::onRunning()
         )
     ) {
         log("ball moved, abort kick");
+        if (brain->tree->getEntry<string>("decision") == "cross") {
+            brain->notifyOpenPlayPassKicked();
+            brain->client->setVelocity(0, 0, 0);
+        }
         return NodeStatus::SUCCESS;
     }
     log(format("ballrange: %.1f, minRange: %.1f", ballRange, _minRange));
@@ -3136,6 +3190,9 @@ NodeStatus Kick::onRunning()
         msecs = msecs + brain->data->ball.range / std::max(0.1, speed) * 1000;
         if (brain->msecsSince(_startTime) > msecs) { // 完成踢球动作
             brain->notifyFreeKickCompleted();
+            if (brain->tree->getEntry<string>("decision") == "cross") {
+                brain->notifyOpenPlayPassKicked();
+            }
             brain->client->setVelocity(0, 0, 0);
             return NodeStatus::SUCCESS;
         }
@@ -3291,7 +3348,10 @@ NodeStatus RLVisionKick::onRunning()
 
         if (!_isDecelerating) {
             if (_pendingRobocupWalk) {
-                if (_visionKickStarted) brain->client->robocupWalk();
+                if (_visionKickStarted) {
+                    brain->client->robocupWalk();
+                    brain->notifyOpenPlayPassKicked();
+                }
                 _pendingRobocupWalk = false;
                 clearState();
                 return NodeStatus::SUCCESS;
@@ -3301,7 +3361,12 @@ NodeStatus RLVisionKick::onRunning()
                     recordExitTime();
                     return NodeStatus::SUCCESS;
                 }
-                brain->client->RLVisionKick(true);
+                if (brain->client->RLVisionKick(true) != 0) {
+                    logExit("visual kick refused by motion server");
+                    clearState();
+                    recordExitTime();
+                    return NodeStatus::SUCCESS;
+                }
                 _headScanStartTime = brain->monotonicNow();
                 _visionKickStarted = true;
             }

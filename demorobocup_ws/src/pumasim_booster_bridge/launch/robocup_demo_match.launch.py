@@ -12,6 +12,7 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
+from pumasim_booster_bridge.launch_utils import load_node_parameters_from_yaml, resolve_sim_field
 from pumasim_booster_bridge.match_supervisor import parse_roster
 
 
@@ -64,6 +65,14 @@ def _launch_match(context):
         team_counts[entry.team_id] = team_counts.get(entry.team_id, 0) + 1
 
     robot_types = {entry.robot_type for entry in roster}
+    default_model = "k1" if robot_types == {"k1"} else "t1"
+    overlay = os.path.join(bridge_share, "config", f"brain_{default_model}.yaml")
+    field = resolve_sim_field(
+        scenario=LaunchConfiguration("scenario").perform(context).strip(),
+        world=LaunchConfiguration("world").perform(context).strip(),
+        field_type=LaunchConfiguration("field_type").perform(context).strip(),
+        default=load_node_parameters_from_yaml(overlay)["game.field_type"],
+    )
     actions = [
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(bridge_launch_path),
@@ -119,6 +128,8 @@ def _launch_match(context):
                 parameters=[
                     {
                         "roster_json": roster_payload,
+                        "field_length": field.length,
+                        "field_width": field.width,
                         "second_half_swaps_teams": second_half_swaps,
                         "auto_place_on_initial": auto_place_initial,
                         "auto_place_on_penalty": auto_place_penalty,
@@ -135,6 +146,7 @@ def _launch_match(context):
                     "robot_name": entry.robot_name,
                     "robot_type": entry.robot_type,
                     "namespaced": "true",
+                    "field_type": field.field_type,
                     "enable_bridge": "false",
                     "relay_rgb": relay_rgb,
                     "relay_camera_info": relay_camera_info,
@@ -170,6 +182,9 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument("enable_com", default_value="true"),
             DeclareLaunchArgument("enable_gc", default_value="true"),
             DeclareLaunchArgument("enable_match_supervisor", default_value="true"),
+            DeclareLaunchArgument("scenario", default_value="", description="PumaSim scenario name or YAML path"),
+            DeclareLaunchArgument("world", default_value="", description="Same override as PumaSim --world"),
+            DeclareLaunchArgument("field_type", default_value="", description="kid_size, adult_size or robo_league"),
             DeclareLaunchArgument("use_mujoco_localization", default_value="false"),
             DeclareLaunchArgument("game_control_ip", default_value="127.0.0.1"),
             DeclareLaunchArgument("gc_port", default_value="3838"),

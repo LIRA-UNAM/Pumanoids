@@ -2,11 +2,69 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import yaml
+
+
+class SimulationField(NamedTuple):
+    field_type: str
+    length: float
+    width: float
+
+
+_FIELDS = {
+    "robocup_kid_2026": SimulationField("kid_size", 9.0, 6.0),
+    "robocup_msl_2026": SimulationField("adult_size", 14.0, 9.0),
+    "robocup_large_2026": SimulationField("robo_league", 22.0, 14.0),
+}
+
+
+def _scenario_world(scenario: str) -> str:
+    path = Path(scenario).expanduser()
+    if not path.is_file() and len(path.parts) == 1:
+        root = os.environ.get("PUMASIM_ROOT")
+        if not root:
+            for parent in Path(__file__).resolve().parents:
+                candidate = parent / "PumaSim"
+                if (candidate / "configs").is_dir():
+                    root = str(candidate)
+                    break
+        if root:
+            filename = path.name if path.suffix else path.name + ".yaml"
+            path = Path(root) / "configs" / filename
+    if not path.is_file():
+        raise ValueError(
+            f"Cannot find PumaSim scenario {scenario!r}. Set PUMASIM_ROOT or use a YAML path."
+        )
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(data, Mapping) or not isinstance(data.get("world"), str) or not data["world"]:
+        raise ValueError(f"Missing PumaSim world in {path}")
+    return data["world"]
+
+
+def resolve_sim_field(
+    *, scenario: str = "", world: str = "", field_type: str = "", default: str = "adult_size"
+) -> SimulationField:
+    """Use the scenario's world unless the simulator was started with --world."""
+    configured = _scenario_world(scenario) if scenario else ""
+    selected = world or configured
+    if selected:
+        if selected not in _FIELDS:
+            raise ValueError(
+                f"Unknown PumaSim world {selected!r}. Expected one of {tuple(_FIELDS)}"
+            )
+        field = _FIELDS[selected]
+        if field_type and field_type != field.field_type:
+            raise ValueError(f"field_type {field_type!r} conflicts with {selected!r}")
+        return field
+    for field in _FIELDS.values():
+        if field.field_type == (field_type or default):
+            return field
+    raise ValueError(f"Unknown game.field_type {field_type or default!r}")
 
 
 def flatten_ros_parameters(

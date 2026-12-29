@@ -25,14 +25,17 @@ from sensor_msgs.msg import Image, JointState
 from std_msgs.msg import String
 from game_controller_interface.msg import GameControlData, RobotInfo, TeamInfo
 from vision_interface.msg import Detections
+from pumasim_booster_bridge.launch_utils import resolve_sim_field
 
 WS_DIR = Path(__file__).resolve().parents[1]
 PUMASIM_DIR = Path(os.environ.get("PUMASIM_ROOT", WS_DIR.parent.parent / "PumaSim"))
 
 
-def write_pumasim_config(path: Path, robot_type: str, spawn_xy: tuple[float, float], yaw: float) -> None:
+def write_pumasim_config(
+    path: Path, robot_type: str, spawn_xy: tuple[float, float], yaw: float, world: str
+) -> None:
     ctrl = "t1_walk" if robot_type == "t1" else "k1_walk"
-    cfg = f"""world: robocup_msl_2026
+    cfg = f"""world: {world}
 
 simulation:
   headless: true
@@ -168,6 +171,7 @@ def _kill_group(proc: subprocess.Popen[Any] | None) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--robot-type", default="t1", choices=["t1", "k1"])
+    parser.add_argument("--world", help="PumaSim world, defaults to S for K1 and M for T1")
     parser.add_argument("--mujoco-loc", default="true", choices=["true", "false"])
     parser.add_argument("--duration", type=float, default=18.0)
     parser.add_argument("--team-id", type=int, default=70)
@@ -175,10 +179,11 @@ def main() -> None:
 
     use_mj = args.mujoco_loc == "true"
     cfg_path = Path(f"/tmp/pumasim_gk_{args.robot_type}.yaml")
-    # For SelfLocate test, start at standard sideline entry position (-5.32, 4.75, -pi/2) or goal mouth (-6.5, 0, 0)
-    spawn = (-6.50, 0.0) if use_mj else (-5.32, 4.50)
+    world = args.world or ("robocup_kid_2026" if args.robot_type == "k1" else "robocup_msl_2026")
+    field = resolve_sim_field(world=world)
+    spawn = (-field.length / 2 + 0.5, 0.0) if use_mj else (-0.38 * field.length, field.width / 2 + 0.25)
     yaw = 0.0 if use_mj else -1.5708
-    write_pumasim_config(cfg_path, args.robot_type, spawn, yaw)
+    write_pumasim_config(cfg_path, args.robot_type, spawn, yaw, world)
 
     sim_log = open(f"/tmp/pumasim_gk_sim_{args.robot_type}.log", "w")
     stack_log = open(f"/tmp/pumasim_gk_stack_{args.robot_type}.log", "w")
@@ -190,6 +195,7 @@ def main() -> None:
     stack_cmd = [
         "ros2", "launch", "pumasim_booster_bridge", "robocup_demo_robot.launch.py",
         "robot_name:=blue_1",
+        f"scenario:={cfg_path}",
         f"robot_type:={args.robot_type}",
         "namespaced:=false",
         "enable_bridge:=true",

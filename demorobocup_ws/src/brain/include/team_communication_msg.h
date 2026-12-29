@@ -27,12 +27,45 @@ struct TeamCommunicationMsg
     int cmd; // 百位为 1 时, 代表自己要球控球. 十位为 1 时, 代表守门员要求另一个球员接替守门员角色, 此时个位数字代表接替球员的 playerId. 例如: 100, 代表自己要球控球, 另一个 striker 进入辅助角色; 011, 代表守门员要出击, 要求 1 号球员接替守门.  
     // 新字段只能追加在旧包末尾，不能插到中间破坏 120 字节旧协议的字段偏移。
     bool isInVisualKick; // 是否正在执行视觉踢球
+    int passReceiverId = 0; // >0 when broadcasting an active open-play pass receiver
+    double passTargetX = 0.0;
+    double passTargetY = 0.0;
 };
 
 constexpr std::size_t TEAM_COMMUNICATION_LEGACY_SIZE =
     offsetof(TeamCommunicationMsg, isInVisualKick);
 static_assert(TEAM_COMMUNICATION_LEGACY_SIZE == 120,
               "legacy team packet prefix must remain byte-compatible");
+
+constexpr std::size_t TEAM_COMMUNICATION_V2_SIZE =
+    offsetof(TeamCommunicationMsg, passReceiverId);
+static_assert(TEAM_COMMUNICATION_V2_SIZE == 124,
+              "v2 team packet prefix layout changed");
+
+struct TeamCommunicationMsgV2
+{
+    int validation = VALIDATION_COMMUNICATION;
+    int communicationId;
+    int teamId;
+    int playerId;
+    int playerRole;
+    bool isAlive;
+    bool isLead;
+    bool ballDetected;
+    bool ballLocationKnown;
+    double ballConfidence;
+    double ballRange;
+    double cost;
+    Point ballPosToField;
+    Pose2D robotPoseToField;
+    double kickDir;
+    double thetaRb;
+    int cmdId;
+    int cmd;
+    bool isInVisualKick;
+};
+static_assert(sizeof(TeamCommunicationMsgV2) == 128,
+              "v2 team packet size changed");
 
 // Original 120-byte packet. Keep an explicit decoder type instead of copying
 // only a prefix into TeamCommunicationMsg.

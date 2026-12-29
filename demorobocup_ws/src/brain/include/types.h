@@ -27,14 +27,36 @@ struct FieldDimensions
     double penaltyAreaWidth = 0.0;  // 禁区的宽
     double goalAreaLength = 0.0;    // 球门区的长
     double goalAreaWidth = 0.0;     // 球门区的宽
-                              // 注意: 禁区比球门区大；禁区和球门区的长与宽实际上要小。这个命名是为了与比赛规则相统一。
+    double goalHeight = 0.0;
+    double goalDepth = 0.0;
+    double lineWidth = 0.0;
+    double cornerArcRadius = 0.0;
+    double markDiameter = 0.0;
+    double borderWidth = 1.0;
+
+    // The rules measure outer edges. Localization observes the axes of the paint.
+    FieldDimensions lineCenters() const
+    {
+        FieldDimensions result = *this;
+        result.length -= lineWidth;
+        result.width -= lineWidth;
+        result.penaltyAreaLength -= lineWidth;
+        result.penaltyAreaWidth -= lineWidth;
+        result.goalAreaLength -= lineWidth;
+        result.goalAreaWidth -= lineWidth;
+        result.circleRadius -= lineWidth / 2;
+        result.penaltyDist -= lineWidth / 2;
+        return result;
+    }
 };
-const FieldDimensions FD_KIDSIZE{9, 6, 1.5, 2.6, 0.75, 2, 5, 1, 3};
-// const FieldDimensions FD_ADULTSIZE{14, 9, 2.1, 2.6, 1.5, 3, 6, 1, 4};
-const FieldDimensions FD_ADULTSIZE{14.16, 9.22, 2.242, 2.6, 1.54, 3.24, 6.192, 1.345, 4};
-// const FieldDimensions FD_ROBOLEAGUE{22, 14, 3.6, 2.6, 2, 2.25, 6.9, 0.75, 3.9};
-// const FieldDimensions FD_ROBOLEAGUE{22, 14, 3.5, 2.6, 2, 5, 8, 2, 5};
-const FieldDimensions FD_ROBOLEAGUE{22.003, 14.126, 3.635, 2.6, 1.99, 5.221, 8.121, 2.307, 5.083};
+
+// RoboCup HSL 2026 S-, M- and L-Fields, in metres. Goal sizes are clear openings.
+const FieldDimensions FD_KIDSIZE{9.0, 6.0, 1.5, 1.8, 0.75, 2.0, 4.0, 1.0, 3.0,
+                                 1.2, 0.7, 0.05, 0.0, 0.10};
+const FieldDimensions FD_ADULTSIZE{14.0, 9.0, 2.0, 2.6, 1.5, 3.0, 6.0, 1.0, 4.0,
+                                   1.8, 0.7, 0.05, 0.5, 0.10};
+const FieldDimensions FD_ROBOLEAGUE{22.0, 14.0, 2.5, 2.6, 2.0, 3.5, 7.0, 1.0, 5.0,
+                                    1.8, 1.0, 0.12, 1.0, 0.15};
 
 // Pose2D, 记录平面上的一个点以及朝向
 struct Pose2D
@@ -223,6 +245,9 @@ struct TMStatus {
     int cmd = 0; // 最后一次发出的指令 
     int cmdId = 0; // 最后一次发出的指令 ID
     rclcpp::Time timeLastCom; // 最后一次通讯时间
+    int passReceiverId = 0; // >0 when teammate is signaling an open-play pass to this player
+    double passTargetX = 0.0;
+    double passTargetY = 0.0;
     rclcpp::Time timeLastDirectBallObs; // Local reconstructed timestamp of teammate direct ball detection
 };
 

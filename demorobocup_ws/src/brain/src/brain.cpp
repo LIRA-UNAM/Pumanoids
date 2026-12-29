@@ -560,6 +560,7 @@ Brain::Brain() : rclcpp::Node("brain_node")
     declare_parameter<double>("strategy.search.arrival_tolerance", 0.65);
     declare_parameter<double>("strategy.freekick.execution_timeout_ms", 10000.0);
     declare_parameter<bool>("strategy.open_play_pass.enable", true);
+    declare_parameter<bool>("strategy.open_play_pass.allow_visual_kick", false);
     declare_parameter<double>("strategy.open_play_pass.min_distance", 1.6);
     declare_parameter<double>("strategy.open_play_pass.max_distance", 6.0);
     declare_parameter<double>("strategy.open_play_pass.min_forward_gain", 0.4);
@@ -1034,8 +1035,15 @@ void Brain::pubKickMsg() {
 
     double goal_x = config->fieldDimensions.length / 2;
     double goal_y = 0.0;
+    if (!goalieVisualKick) {
+        std::lock_guard<std::mutex> cooperationLock(data->cooperationMutex);
+        if (data->openPlayPass.active && data->openPlayPass.receiverId > 0) {
+            goal_x = data->openPlayPass.target.x;
+            goal_y = data->openPlayPass.target.y;
+        }
+    }
     const double clearanceDir = kick_geometry::directionToOpponentGoal(
-        ballField.x, ballField.y, goal_x);
+        ballField.x, ballField.y, config->fieldDimensions.length / 2);
     kickMsg.dir = toPInPI((goalieVisualKick ? clearanceDir : data->kickDir)
                          - data->robotPoseToField.theta);
     Pose2D goalPose;
@@ -2074,6 +2082,19 @@ void Brain::clearOpenPlayPassState(const char *reason)
     data->openPlayPass.reason = reason != nullptr ? reason : "inactive";
 }
 
+void Brain::notifyOpenPlayPassKicked()
+{
+    std::lock_guard<std::mutex> cooperationLock(data->cooperationMutex);
+    if (!data->openPlayPass.active || data->openPlayPass.receiverId <= 0) {
+        return;
+    }
+    const auto now = monotonicNow();
+    data->openPlayPass.postPassYieldUntil = now + rclcpp::Duration::from_seconds(2.8);
+    data->openPlayPass.active = false;
+    data->openPlayPass.receiverId = 0;
+    data->openPlayPass.reason = "pass_kicked_yield";
+}
+
 open_play_pass_policy::Decision Brain::evaluateOpenPlayPass(
     double directShotDir,
     double directGoalAngleSpan)
@@ -2570,9 +2591,26 @@ void Brain::updateCostToKick() {
         log_(format("localization cost: %.1f", 100.0));  
 
     }
-    
+
+    bool postPassYieldActive = false;
+    {
+        std::lock_guard<std::mutex> cooperationLock(data->cooperationMutex);
+        const auto now = monotonicNow();
+        if (data->openPlayPass.postPassYieldUntil.nanoseconds() > 0 &&
+            data->openPlayPass.postPassYieldUntil.get_clock_type() == now.get_clock_type() &&
+            now.nanoseconds() < data->openPlayPass.postPassYieldUntil.nanoseconds()) {
+            postPassYieldActive = true;
+        }
+    }
+    if (postPassYieldActive) {
+        cost += 6.0;
+        log_("post-pass yield cost: 6.0");
+    }
+
     double lastCost = data->tmMyCost;
-    data->tmMyCost = lastCost * 0.8 + cost * 0.2;
+    data->tmMyCost = postPassYieldActive
+        ? std::max(lastCost, cost)
+        : (lastCost * 0.8 + cost * 0.2);
     log_(format("lastCost: %.1f, newCost: %.1f, smoothCost: %.1f", lastCost, cost, data->tmMyCost));
 
     return;

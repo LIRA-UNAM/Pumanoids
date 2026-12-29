@@ -37,6 +37,7 @@ struct OpenPlayPassState
     double score = 0.0;
     string reason = "inactive";
     rclcpp::Time updatedAt{0, 0, RCL_STEADY_TIME};
+    rclcpp::Time postPassYieldUntil{0, 0, RCL_STEADY_TIME};
 };
 
 using namespace std;
@@ -187,6 +188,7 @@ public:
         tmStatus[idx].isAlive = false;
         tmStatus[idx].isLead = false;
         tmStatus[idx].isInVisualKick = false;
+        tmStatus[idx].passReceiverId = 0;
     }
     int tmCmdId = 0; // 全队最新的 cmdId, 每个队员发布新指令时, 此值都加 1;
     rclcpp::Time tmLastCmdChangeTime; // 最后一次收到或发送新指令的时间

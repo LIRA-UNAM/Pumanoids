@@ -3,7 +3,7 @@
 #include <cctype>
 
 void BrainConfig::calcMapLines() {
-    auto fd = fieldDimensions;
+    const auto fd = fieldDimensions.lineCenters();
     mapLines.clear();
     
     FieldLine oppoGoalLine;
@@ -144,7 +144,7 @@ void BrainConfig::calcMapLines() {
 }
 
 void BrainConfig::calcMapMarkings() {
-    auto fd = fieldDimensions;
+    const auto fd = fieldDimensions.lineCenters();
     mapMarkings.clear();
 
     vector<string> halves = {"S", "O"};
@@ -243,7 +243,7 @@ void BrainConfig::handle()
         throw invalid_argument("[Error] player_id must be one of [1, .. 11]. Got: " + to_string(playerId));
     }
 
-    // fieldType [adult_size, kid_size]
+    // HSL 2026 field selection
     if (fieldType == "adult_size")
     {
         fieldDimensions = FD_ADULTSIZE;
@@ -252,7 +252,7 @@ void BrainConfig::handle()
     {
         fieldDimensions = FD_KIDSIZE;
     }
-        else if (fieldType == "robo_league")
+    else if (fieldType == "robo_league")
     {
         fieldDimensions = FD_ROBOLEAGUE;
     }

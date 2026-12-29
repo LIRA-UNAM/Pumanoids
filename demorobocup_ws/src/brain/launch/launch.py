@@ -115,9 +115,18 @@ def handle_configuration(context, *args, **kwargs):
     if os.path.isfile(config_local_file):
         params.append(config_local_file)
     if sim and bridge_share:
+        from pumasim_booster_bridge.launch_utils import load_node_parameters_from_yaml, resolve_sim_field
+
         sim_brain_yaml = os.path.join(bridge_share, 'config', f'brain_{robot_type}.yaml')
         if os.path.isfile(sim_brain_yaml):
             params.append(sim_brain_yaml)
+            field = resolve_sim_field(
+                scenario=LaunchConfiguration('scenario').perform(context).strip(),
+                world=LaunchConfiguration('world').perform(context).strip(),
+                field_type=LaunchConfiguration('field_type').perform(context).strip(),
+                default=load_node_parameters_from_yaml(sim_brain_yaml)['game.field_type'],
+            )
+            config['game.field_type'] = field.field_type
     params.append(config)
 
     return [
@@ -168,6 +177,9 @@ def generate_launch_description():
             default_value='t1',
             description='仿真机型覆盖 (t1 | k1), 仅在 sim:=true 时生效'
         ),
+        DeclareLaunchArgument('scenario', default_value='', description='PumaSim scenario name or YAML path'),
+        DeclareLaunchArgument('world', default_value='', description='Same override as PumaSim --world'),
+        DeclareLaunchArgument('field_type', default_value='', description='kid_size, adult_size or robo_league'),
         DeclareLaunchArgument(
             'use_mujoco_localization',
             default_value='false',

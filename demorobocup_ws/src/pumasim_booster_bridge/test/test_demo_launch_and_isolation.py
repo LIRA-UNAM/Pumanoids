@@ -214,6 +214,7 @@ def test_launch_utils_flatten_and_precedence() -> None:
     merged_k1 = {**base, **k1, "game.team_id": 71, "game.player_id": 3}
 
     assert merged_t1["game.field_type"] == "adult_size"
+    assert merged_k1["game.field_type"] == "kid_size"
     assert merged_t1["game.number_of_players"] == 1
     assert merged_t1["game_control_ip"] == "127.0.0.1"
     assert merged_t1["robot.robot_height"] == pytest.approx(1.05)
@@ -405,7 +406,7 @@ def test_brain_parameter_name_mismatch_regression_and_dual_instance_param_get(
             (
                 "/brain_red_1",
                 {
-                    "game.field_type": "String value is: adult_size",
+                    "game.field_type": "String value is: kid_size",
                     "robot.odom_factor": "Double value is: 1.0",
                     "robot.robot_height": "Double value is: 0.8",
                     "vision.cam_pixel_width": "Double value is: 640.0",
@@ -1250,6 +1251,43 @@ def test_native_launches_sim_flag_and_physical_defaults() -> None:
     assert brain_demo_params["locator.mujoco_localization_topic"] == "/blue_2/ground_truth/localization"
 
 
+def test_field_selection_from_pumasim_scenario(tmp_path, monkeypatch) -> None:
+    from pumasim_booster_bridge.launch_utils import resolve_sim_field
+
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    scenario = configs / "mixed.yaml"
+    scenario.write_text("world: robocup_kid_2026\n")
+    monkeypatch.setenv("PUMASIM_ROOT", str(tmp_path))
+    assert resolve_sim_field(scenario="mixed") == ("kid_size", 9.0, 6.0)
+    assert resolve_sim_field(scenario=str(scenario), world="robocup_msl_2026") == (
+        "adult_size", 14.0, 9.0
+    )
+    assert resolve_sim_field(world="robocup_large_2026") == ("robo_league", 22.0, 14.0)
+    with pytest.raises(ValueError, match="conflicts"):
+        resolve_sim_field(scenario="mixed", field_type="adult_size")
+    with pytest.raises(ValueError, match="Unknown PumaSim world"):
+        resolve_sim_field(world="unknown")
+
+    for launch_path, args in (
+        (_WS_SRC / "brain" / "launch" / "launch.py", {"sim": "true"}),
+        (_PKG_ROOT / "launch" / "robocup_demo_robot.launch.py", {"enable_brain": "true"}),
+    ):
+        for model, field in (("t1", "kid_size"), ("k1", "adult_size")):
+            nodes, _ = _eval_launch_node(launch_path, {
+                **args, "robot_type": model, "scenario": str(scenario),
+                "world": "robocup_msl_2026" if model == "k1" else "",
+            })
+            assert nodes[-1]["param_dicts"][-1]["game.field_type"] == field
+
+    nodes, _ = _eval_launch_node(
+        _PKG_ROOT / "launch" / "robocup_demo_match.launch.py",
+        {"robots": "blue_1,red_1", "robot_type": "t1", "scenario": str(scenario)},
+    )
+    supervisor = next(p for node in nodes for p in node["param_dicts"] if "roster_json" in p)
+    assert (supervisor["field_length"], supervisor["field_width"]) == (9.0, 6.0)
+
+
 def test_match_supervisor_roster_sides_and_sidelines() -> None:
     import importlib.util
     import math
@@ -1308,6 +1346,7 @@ def test_match_supervisor_roster_sides_and_sidelines() -> None:
     robot_launches = [dict(include.launch_arguments) for include in includes[1:]]
     assert [args["robot_type"] for args in robot_launches] == ["k1", "k1", "t1"]
     assert all(args["enable_bridge"] == "false" for args in robot_launches)
+    assert all(args["field_type"] == "adult_size" for args in robot_launches)
 
 
 @pytest.mark.skipif(not _RUN_E2E, reason="opt-in real separate-process ROS 2 test")

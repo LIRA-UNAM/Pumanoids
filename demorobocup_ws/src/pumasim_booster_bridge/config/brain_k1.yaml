@@ -2,7 +2,7 @@ brain_node:
   ros__parameters:
     game_control_ip: "127.0.0.1"
     game:
-      field_type: "adult_size"
+      field_type: "kid_size"
     robot:
       robot_height: 0.80
       odom_factor: 1.0
@@ -17,7 +17,10 @@ brain_node:
       head_pitch_limit_up: -0.34
       head_pitch_limit_down: 0.44
     strategy:
+      # Disabled until the new vision model (any_Vision) is trained and visual_kick
+      # pass-distance control is validated end-to-end.
       enable_auto_visual_kick: false
+      auto_visual_kick_enable_dist_max: 1.15
       enable_shoot: false
       tm_ball_confidence_threshold: 65.0
       search:
@@ -26,6 +29,7 @@ brain_node:
         vtheta_limit: 0.95
       open_play_pass:
         enable: true
+        allow_visual_kick: false
         min_distance: 1.4
         max_distance: 4.8
         lead_distance: 0.25
@@ -33,8 +37,9 @@ brain_node:
       self_robot_radius: 0.30
       upright_robot_radius: 0.40
       fallen_robot_radius: 0.65
-      robot_avoidance_speed: 0.65
-      robot_avoidance_min_vy: 0.12
+      robot_avoidance_speed: 0.85
+      robot_avoidance_min_speed: 0.62
+      robot_avoidance_min_vy: 0.45
       avoid_during_chase: true
     rerunLog:
       visual_hz: 20.0
@@ -45,8 +50,15 @@ brain_node:
       depth_image_topic: "/boostercamera/head/depth"
       cam_pixel_width: 640.0
       cam_pixel_height: 480.0
-      cam_fov_x: 62.0
-      cam_fov_y: 48.0
+      # Original demo placeholder FOV (commented out because it did not match
+      # the calibrated physical Booster K1 camera in PumaSim):
+      # cam_fov_x: 62.0
+      # cam_fov_y: 48.0
+      # Calibrated Booster K1 FOV derived from K1_CAMERA_MATRIX (calibrated at
+      # 960x720, scaled to 640x480 -> fx=277.446, fy=252.982 in vision_k1.yaml):
+      # 2*atan(320/277.446) = 98.1 deg, 2*atan(240/252.982) = 87.0 deg.
+      cam_fov_x: 98.1
+      cam_fov_y: 87.0
     goalkeeper:
       engine: "v2"
       mode: "attack"

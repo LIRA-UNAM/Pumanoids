@@ -32,8 +32,8 @@ from pumasim_booster_bridge.launch_utils import load_node_parameters_from_yaml
 
 WS_DIR = Path(__file__).resolve().parents[1]
 CORNERS = [10.0, 5.0, 10.0, -5.0, 0.5, -1.0, 0.5, 1.0]
-FIELD_LEN = 14.16
-OWN_GOAL_X = -FIELD_LEN / 2.0  # -7.08
+FIELD_LEN = 14.0
+OWN_GOAL_X = -FIELD_LEN / 2.0  # M-Field, shared by the synthetic scenarios for both robot models.
 
 
 def _wrap_pi(a: float) -> float:
@@ -358,6 +358,7 @@ def launch_brain_proc(
         "-p", f"tree_file_path:={tree_path}",
         "-p", f"vision_config_path:={vision_cfg}",
         "-p", f"vision_config_local_path:={vision_local}",
+        "-p", "game.field_type:=adult_size",
         "-p", f"game.team_id:={team_id}",
         "-p", f"game.player_id:={player_id}",
         "-p", f"game.player_role:={role}",

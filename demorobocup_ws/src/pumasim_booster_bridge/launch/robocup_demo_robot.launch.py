@@ -13,6 +13,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from pumasim_booster_bridge.launch_utils import (
     load_node_parameters_from_yaml,
+    resolve_sim_field,
     simulation_velocity_limits,
 )
 
@@ -174,6 +175,7 @@ def _launch_robot_stack(context):
     player_id = int(LaunchConfiguration("player_id").perform(context))
     player_role = LaunchConfiguration("player_role").perform(context)
     player_start_pos = LaunchConfiguration("player_start_pos").perform(context).strip()
+    field_type = LaunchConfiguration("field_type").perform(context).strip()
     number_of_players = int(LaunchConfiguration("number_of_players").perform(context))
     game_control_ip = LaunchConfiguration("game_control_ip").perform(context).strip()
     tree = LaunchConfiguration("tree").perform(context)
@@ -301,6 +303,13 @@ def _launch_robot_stack(context):
 
         if player_start_pos:
             instance_brain_params["game.player_start_pos"] = player_start_pos
+        field = resolve_sim_field(
+            scenario=LaunchConfiguration("scenario").perform(context).strip(),
+            world=LaunchConfiguration("world").perform(context).strip(),
+            field_type=field_type,
+            default=overlay_brain_params["game.field_type"],
+        )
+        instance_brain_params["game.field_type"] = field.field_type
 
         actions.append(
             Node(
@@ -351,6 +360,13 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument("player_id", default_value="1"),
             DeclareLaunchArgument("player_role", default_value="goal_keeper"),
             DeclareLaunchArgument("player_start_pos", default_value=""),
+            DeclareLaunchArgument("scenario", default_value="", description="PumaSim scenario name or YAML path"),
+            DeclareLaunchArgument("world", default_value="", description="Same override as PumaSim --world"),
+            DeclareLaunchArgument(
+                "field_type",
+                default_value="",
+                description="Optional override for game.field_type (adult_size | kid_size | robo_league).",
+            ),
             DeclareLaunchArgument("number_of_players", default_value="1"),
             DeclareLaunchArgument("game_control_ip", default_value="127.0.0.1"),
             DeclareLaunchArgument("tree", default_value="game.xml"),

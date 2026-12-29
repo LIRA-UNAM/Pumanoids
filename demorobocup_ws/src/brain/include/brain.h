@@ -293,6 +293,7 @@ public:
         double directShotDir,
         double directGoalAngleSpan);
     void clearOpenPlayPassState(const char *reason = "inactive");
+    void notifyOpenPlayPassKicked();
 
     /**
      * @brief 计算前方角度范围x米内是否有障碍物

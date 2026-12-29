@@ -5,7 +5,7 @@
 void Locator::init(FieldDimensions fd, int minMarkerCntParam, double residualToleranceParam, double muOffestParam, bool enableLogParam, string logIPParam)
 {
     fieldDimensions = fd;
-    calcFieldMarkers(fd);
+    calcFieldMarkers(fd.lineCenters());
     minMarkerCnt = minMarkerCntParam;
     residualTolerance = residualToleranceParam;
     muOffset = muOffestParam;

@@ -139,6 +139,7 @@ brain_node:
         execution_timeout_ms: 10000.0
       open_play_pass:
         enable: true
+        allow_visual_kick: false
         min_distance: 1.6
         max_distance: 6.0
         min_forward_gain: 0.4
