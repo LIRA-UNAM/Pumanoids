@@ -307,7 +307,11 @@ def _launch_robot_stack(context):
         if enable_visual_kick_arg:
             vk_on = _as_bool(enable_visual_kick_arg, "enable_visual_kick")
             instance_brain_params["strategy.enable_auto_visual_kick"] = vk_on
-            instance_brain_params["strategy.open_play_pass.allow_visual_kick"] = vk_on
+            # Keep open-play passes on controlled cross kicks (receivable speed) since
+            # k1_kick_policy.onnx is trained as a fixed ~4-5 m full-power shot policy.
+            instance_brain_params["strategy.open_play_pass.allow_visual_kick"] = False
+            if vk_on:
+                instance_brain_params["strategy.auto_visual_kick_max_direction_error"] = 0.35
         field = resolve_sim_field(
             scenario=LaunchConfiguration("scenario").perform(context).strip(),
             world=LaunchConfiguration("world").perform(context).strip(),

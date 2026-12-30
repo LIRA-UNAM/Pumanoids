@@ -21,6 +21,9 @@ brain_node:
       # pass-distance control is validated end-to-end.
       enable_auto_visual_kick: false
       auto_visual_kick_enable_dist_max: 1.15
+      # Require +/-20 deg (0.35 rad) alignment behind the ball via Adjust before
+      # launching visual_kick so passes and shots are struck cleanly on target.
+      auto_visual_kick_max_direction_error: 0.35
       enable_shoot: false
       tm_ball_confidence_threshold: 65.0
       search:
@@ -32,10 +35,11 @@ brain_node:
         allow_visual_kick: false
         min_distance: 1.4
         max_distance: 4.8
-        lead_distance: 0.25
-        # K1 needs ~3-4 s to orbit behind the ball in Adjust; holding the pass
+        lead_distance: 0.85
+        max_backward_when_blocked: 1.5
+        # K1 needs ~3-5 s to orbit behind the ball in Adjust; holding the pass
         # commit prevents aborting mid-turn when the shot blocker leaves camera FOV.
-        commit_duration_ms: 4500.0
+        commit_duration_ms: 6500.0
         commit_max_ball_range: 1.15
     obstacle_avoidance:
       # Booster K1 torso half-width is ~0.19 m; combined with monocular front-foot

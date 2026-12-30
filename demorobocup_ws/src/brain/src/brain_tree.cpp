@@ -2769,8 +2769,10 @@ NodeStatus StrikerDecide::tick() {
 
     // 判断是否穿过了 KickDir
     double deltaDir = toPInPI(kickDir - dir_rb_f);
+    double headingDeltaDir = toPInPI(kickDir - brain->data->robotPoseToField.theta);
     const bool visualKickDirectionReady =
-        fabs(deltaDir) <= autoVisualKickMaxDirectionError;
+        fabs(deltaDir) <= autoVisualKickMaxDirectionError &&
+        fabs(headingDeltaDir) <= autoVisualKickMaxDirectionError;
     log(format("ballRange: %.2f, ballYaw: %.2f, ballX:%.2f, ballY: %.2f kickDir: %.2f, dir_rb_f: %.2f, deltaDir: %.2f, visualDirReady: %d, angleGoodForKick: %d, angleGoodForShoot: %d, shootPossible: %d, powerShootPossible: %d",
         ballRange, ballYaw, ballX, ballY, kickDir, dir_rb_f, deltaDir,
         visualKickDirectionReady, angleGoodForKick, angleGoodForShoot,
