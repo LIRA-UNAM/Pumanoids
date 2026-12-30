@@ -34,12 +34,18 @@ brain_node:
         max_distance: 4.8
         lead_distance: 0.25
     obstacle_avoidance:
-      self_robot_radius: 0.30
-      upright_robot_radius: 0.40
-      fallen_robot_radius: 0.65
+      # Booster K1 torso half-width is ~0.19 m; combined with monocular front-foot
+      # ground-projection offset (~0.15 m), 0.24 + 0.28 + 0.08 m keeps ~0.75-0.80 m
+      # center-to-center separation without false overlap-escape stalls at >1.1 m.
+      self_robot_radius: 0.24
+      upright_robot_radius: 0.28
+      max_robot_footprint_radius_increase: 0.06
+      robot_path_clearance: 0.08
+      fallen_robot_radius: 0.55
+      chase_ao_safe_dist: 1.2
       robot_avoidance_speed: 0.85
-      robot_avoidance_min_speed: 0.62
-      robot_avoidance_min_vy: 0.45
+      robot_avoidance_min_speed: 0.55
+      robot_avoidance_min_vy: 0.35
       avoid_during_chase: true
     rerunLog:
       visual_hz: 20.0

@@ -820,17 +820,19 @@ int RobotClient::moveToPoseOnField2(double tx, double ty, double ttheta, double 
             : ((usedScanFallback || !plan.hasPath) ? "scan_fallback" : "detour");
         avoidanceLog.selectedAngle = avoidAngle;
         avoidanceLog.selectedClearance = selectedClearance;
-        const double selectedSide = std::fabs(std::sin(avoidAngle)) > 0.05
-            ? std::copysign(1.0, std::sin(avoidAngle))
-            : plan.avoidanceSide;
-        if (std::fabs(selectedSide) > 0.1) {
-            const bool sideFirstSelected = std::fabs(_move2AvoidSide) <= 0.1;
-            const bool sideChanged = _move2AvoidSide * selectedSide < 0.0;
-            if (sideFirstSelected || sideChanged) {
-                _move2AvoidUntil = now + rclcpp::Duration::from_seconds(lockMsecs / 1000.0);
+        if (!plan.escapingOverlap) {
+            const double selectedSide = std::fabs(std::sin(avoidAngle)) > 0.05
+                ? std::copysign(1.0, std::sin(avoidAngle))
+                : plan.avoidanceSide;
+            if (std::fabs(selectedSide) > 0.1) {
+                const bool sideFirstSelected = std::fabs(_move2AvoidSide) <= 0.1;
+                const bool sideChanged = _move2AvoidSide * selectedSide < 0.0;
+                if (sideFirstSelected || sideChanged) {
+                    _move2AvoidUntil = now + rclcpp::Duration::from_seconds(lockMsecs / 1000.0);
+                }
+                _move2AvoidSide = selectedSide;
+                avoidanceLog.avoidanceSide = selectedSide;
             }
-            _move2AvoidSide = selectedSide;
-            avoidanceLog.avoidanceSide = selectedSide;
         }
         if (std::hypot(vx, vy) < 1e-4) {
             vtheta = blockedRecoveryTurn(avoidAngle);
@@ -870,7 +872,9 @@ int RobotClient::moveToPoseOnField2(double tx, double ty, double ttheta, double 
     avoidanceLog.sentVy = vy;
     avoidanceLog.sentVtheta = vtheta;
     if (avoidObstacle) brain->logObstacleAvoidance(std::move(avoidanceLog));
-    return setVelocity(vx, vy, vtheta);
+    return setVelocity(
+        vx, vy, vtheta,
+        !avoidanceCommand, !avoidanceCommand, !avoidanceCommand);
 }
 
 int RobotClient::moveToPoseOnField3(double tx, double ty, double ttheta, double longRangeThreshold, double turnThreshold, double vxLimit, double vyLimit, double vthetaLimit, double xTolerance, double yTolerance, double thetaTolerance, bool avoidObstacle) {
@@ -963,14 +967,16 @@ int RobotClient::moveToPoseOnField3(double tx, double ty, double ttheta, double 
                 vx = limitedVelocity.x;
                 vy = limitedVelocity.y;
                 vtheta = 0.0;
-                const double selectedSide = std::fabs(std::sin(avoidAngle)) > 0.05
-                    ? std::copysign(1.0, std::sin(avoidAngle))
-                    : plan.avoidanceSide;
-                if (std::fabs(selectedSide) > 0.1) {
-                    if (std::fabs(_move3AvoidSide) <= 0.1 || _move3AvoidSide * selectedSide < 0.0) {
-                        _move3AvoidUntil = now + rclcpp::Duration::from_seconds(lockMsecs / 1000.0);
+                if (!plan.escapingOverlap) {
+                    const double selectedSide = std::fabs(std::sin(avoidAngle)) > 0.05
+                        ? std::copysign(1.0, std::sin(avoidAngle))
+                        : plan.avoidanceSide;
+                    if (std::fabs(selectedSide) > 0.1) {
+                        if (std::fabs(_move3AvoidSide) <= 0.1 || _move3AvoidSide * selectedSide < 0.0) {
+                            _move3AvoidUntil = now + rclcpp::Duration::from_seconds(lockMsecs / 1000.0);
+                        }
+                        _move3AvoidSide = selectedSide;
                     }
-                    _move3AvoidSide = selectedSide;
                 }
             }
         } else {
@@ -1008,7 +1014,9 @@ int RobotClient::moveToPoseOnField3(double tx, double ty, double ttheta, double 
     vx = cap(vx, vxLimit, -vxLimit);
     vy = cap(vy, avoidanceCommand ? avoidanceVyLimit : vyLimit, -(avoidanceCommand ? avoidanceVyLimit : vyLimit));
     vtheta = cap(vtheta, vthetaLimit, -vthetaLimit);
-    return setVelocity(vx, vy, vtheta);
+    return setVelocity(
+        vx, vy, vtheta,
+        !avoidanceCommand, !avoidanceCommand, !avoidanceCommand);
 }
 
 double RobotClient::msecsToCollide(double vx, double vy, double vtheta, double maxTime) {

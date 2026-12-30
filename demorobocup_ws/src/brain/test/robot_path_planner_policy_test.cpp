@@ -190,6 +190,23 @@ int main()
                "own goal area exclusion circles should sit inside own goal box");
     }
 
+    // 9. Two-opponent wall (Scene 2 geometry) routes cleanly around while preserving locked side
+    policy::PlanOptions wallOpts{};
+    wallOpts.extraClearance = 0.12;
+    wallOpts.previousSide = 1.0;
+    wallOpts.lockPreviousSide = true;
+    wallOpts.hardLockPreviousSide = true;
+    wallOpts.kinematics = {true, 0.95, 1.25, 0.4, 0.20};
+    const std::vector<policy::CircleObstacle> twoOpps{
+        {{1.07, 0.89}, 0.80}, {{1.02, -0.69}, 0.80}};
+    const auto wallPlan = policy::planPathWithOptions({2.44, 0.31}, twoOpps, wallOpts);
+    expect(!wallPlan.direct && wallPlan.hasPath && !wallPlan.escapingOverlap,
+           "two-opponent wall failed to find a non-overlapping detour");
+    expect(wallPlan.avoidanceSide > 0.5,
+           "two-opponent wall did not respect locked avoidance side");
+    expect(wallPlan.minimumClearance >= -1e-4,
+           "detour first segment intersects the inflated obstacle");
+
     std::cout << "robot path planner policy tests passed\n";
     return 0;
 }

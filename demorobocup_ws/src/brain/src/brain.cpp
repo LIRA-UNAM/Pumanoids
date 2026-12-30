@@ -1452,24 +1452,32 @@ void Brain::handleCooperation() {
     int myStrikerCostRank = 0;
     int myStrikerIDRank = 0;
     const bool selfIsStriker = tree->getEntry<string>("player_role") == "striker";
+    int aliveStrikerCount = selfIsStriker ? 1 : 0;
     for (int tmIdx : aliveTmIdxs) {
         const auto &tm = tmSnap[tmIdx];
         const bool teammateRanksAhead =
             tm.cost < data->tmMyCost - COST_TIE_EPS ||
             (std::fabs(tm.cost - data->tmMyCost) <= COST_TIE_EPS && tmIdx + 1 < selfId);
         if (teammateRanksAhead) ++myCostRank;
-        if (selfIsStriker && tm.role == "striker" && teammateRanksAhead) {
-            ++myStrikerCostRank;
+        if (tm.role == "striker") {
+            ++aliveStrikerCount;
+            if (selfIsStriker && teammateRanksAhead) {
+                ++myStrikerCostRank;
+            }
         }
         if (tmIdx < selfIdx && tm.role == "striker") ++myStrikerIDRank;
     }
     data->tmMyCostRank = myCostRank;
     data->tmMyStrikerCostRank = selfIsStriker ? myStrikerCostRank : 0;
+    data->tmAliveStrikerCount = aliveStrikerCount;
     data->myStrikerIDRank = myStrikerIDRank;
 
+    // Two-half kickoff split (ranks 0/1 opponent half, ranks 2/3 own half)
+    // only applies when at least 3 active strikers exist so both halves are covered.
     const bool kickoffTacticalPhase =
         (data->isKickingOff || data->isOpponentKickingOff) &&
-        tree->getEntry<string>("gc_game_state") == "PLAY";
+        tree->getEntry<string>("gc_game_state") == "PLAY" &&
+        aliveStrikerCount >= 3;
     if (!data->isKickingOff && !data->isOpponentKickingOff) {
         data->kickoffStrikerGroupRank = -1;
         data->kickoffStrikerGroupLatched = false;

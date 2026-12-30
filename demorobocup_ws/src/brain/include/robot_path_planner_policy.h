@@ -535,7 +535,7 @@ inline PathPlan planPathWithOptions(
             if (visited[next] || next == current) continue;
             if (current == 0 && hardLockPreviousSide &&
                 std::fabs(previousSide) > 0.1 &&
-                nodes[next].point.y * previousSide < -0.05) {
+                nodes[next].point.y * previousSide < 0.05) {
                 continue;
             }
             bool clear = true;

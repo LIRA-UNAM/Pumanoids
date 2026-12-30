@@ -627,9 +627,13 @@ bool visualKickBallUsable(Brain *brain, bool goalieKick)
 
 bool kickoffTacticalPhase(Brain *brain)
 {
+    // Splitting strikers into opponent-half (rank < 2) vs own-half (rank >= 2)
+    // requires at least 3 active strikers; in 1v1/2v2/3v3 there is no rank >= 2
+    // defender, so holding rank 0 in the opponent half leaves own half empty.
     return (brain->data->isKickingOff || brain->data->isOpponentKickingOff) &&
         brain->tree->getEntry<string>("gc_game_state") == "PLAY" &&
-        brain->tree->getEntry<string>("player_role") == "striker";
+        brain->tree->getEntry<string>("player_role") == "striker" &&
+        brain->data->tmAliveStrikerCount >= 3;
 }
 
 int kickoffGroupRank(Brain *brain)
@@ -1232,14 +1236,19 @@ NodeStatus Chase::tick()
             vx = limitedVelocity.x;
             vy = limitedVelocity.y;
             vtheta = ballYaw;
-            const double selectedSide = std::fabs(std::sin(avoidDir)) > 0.05
-                ? std::copysign(1.0, std::sin(avoidDir))
-                : robotPlan.avoidanceSide;
-            if (std::fabs(selectedSide) > 0.1) {
-                if (std::fabs(_avoidSide) <= 0.1 || _avoidSide * selectedSide < 0.0) {
-                    _avoidUntil = now + rclcpp::Duration::from_seconds(lockMsecs / 1000.0);
+            // Do not overwrite/lock the committed avoidance side with a transient
+            // radial overlap-escape vector (which points away from the grazed obstacle
+            // and would flip the robot back into an adjacent obstacle).
+            if (!robotPlan.escapingOverlap) {
+                const double selectedSide = std::fabs(std::sin(avoidDir)) > 0.05
+                    ? std::copysign(1.0, std::sin(avoidDir))
+                    : robotPlan.avoidanceSide;
+                if (std::fabs(selectedSide) > 0.1) {
+                    if (std::fabs(_avoidSide) <= 0.1 || _avoidSide * selectedSide < 0.0) {
+                        _avoidUntil = now + rclcpp::Duration::from_seconds(lockMsecs / 1000.0);
+                    }
+                    _avoidSide = selectedSide;
                 }
-                _avoidSide = selectedSide;
             }
         }
     } else {
@@ -1256,7 +1265,12 @@ NodeStatus Chase::tick()
     vy = cap(vy, avoidanceCommand ? avoidanceVyLimit : vyLimit, -(avoidanceCommand ? avoidanceVyLimit : vyLimit));
     vtheta = cap(vtheta, vthetaLimit, -vthetaLimit);
 
-    brain->client->setVelocity(vx, vy, vtheta);
+    // When obstacle avoidance is active, velocityForPath already enforces the 2D
+    // minimum speed; skip per-axis 0.30m/s snapping so near-lateral detours do not
+    // oscillate vx between -0.30 and +0.30 m/s.
+    brain->client->setVelocity(
+        vx, vy, vtheta,
+        !avoidanceCommand, !avoidanceCommand, !avoidanceCommand);
     return NodeStatus::SUCCESS;
 }
 

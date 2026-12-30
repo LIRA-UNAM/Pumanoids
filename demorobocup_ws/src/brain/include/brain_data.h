@@ -211,6 +211,7 @@ public:
     double tmMyCost = 0.; // 我接近球的成本, 用于多机配合. 基本上 cost 相当于我踢到球需要花的秒数.
     int tmMyCostRank = 0; // 我接近球的成本排名, 用于多机配合. 基本上 cost 相当于我踢到球需要花的秒数.
     int tmMyStrikerCostRank = 0; // 仅在前锋中按 cost 排名，用于我方普通开球阶段的攻守分组.
+    int tmAliveStrikerCount = 1; // 当前存活前锋总数（含自己），少于 3 人时不启用开球半区双分组待命.
     int kickoffStrikerGroupRank = -1; // 开球阶段锁定的前锋分组排名(0/1 对方半场, 2/3 己方半场).
     bool kickoffStrikerGroupLatched = false;
     int kickoffBallHalf = 0; // 开球阶段球所在半区: -1 己方, 1 对方, 0 尚未确定.
