@@ -2354,7 +2354,9 @@ NodeStatus Adjust::tick()
     double thetaRobotField = brain->data->robotPoseToField.theta;
     double tangentialDirRobot = dir_rb_f + M_PI / 2 * (deltaDir > 0 ? -1.0 : 1.0) - thetaRobotField;
     double radialDirRobot = dir_rb_f - thetaRobotField;
-    double sr = cap(ballRange - range, 0.5, 0.0);
+    // Allow modest outward radial correction when orbiting close to the ball so
+    // large pass/kick alignment turns do not spiral into and accidentally bump the ball.
+    double sr = cap(ballRange - range, 0.5, -0.25);
 
     vx = st * cos(tangentialDirRobot) + sr * cos(radialDirRobot);
     vy = st * sin(tangentialDirRobot) + sr * sin(radialDirRobot);
@@ -2368,7 +2370,7 @@ NodeStatus Adjust::tick()
         vy = 0;
     }
 
-    vx = cap(vx, vxLimit, -0.0);
+    vx = cap(vx, vxLimit, -0.25);
     vy = cap(vy, vyLimit, -vyLimit);
     vtheta = cap(vtheta, vthetaLimit, -vthetaLimit);
 
@@ -2783,7 +2785,11 @@ NodeStatus StrikerDecide::tick() {
         previousSampleIsRecent &&
         deltaDir * lastDeltaDir <= 0 &&
         fabs(deltaDir) < M_PI / 6;
-    reachedKickDir = reachedKickDir || fabs(deltaDir) < 0.1;
+    // For pass/cross kicks (which bypass the wide goal-mouth angleGoodForKick check),
+    // real monocular vision + walking orbit need a ~12.6 deg (0.22 rad) alignment window
+    // so the kicker fires cleanly on target instead of orbiting past and clipping the ball.
+    const double kickDirTol = (brain->data->kickType == "cross") ? 0.22 : 0.10;
+    reachedKickDir = reachedKickDir || fabs(deltaDir) < kickDirTol;
     timeLastTick = now;
     lastDeltaDir = deltaDir;
     hasLastDeltaDir = true;

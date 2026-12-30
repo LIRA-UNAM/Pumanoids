@@ -176,7 +176,10 @@ bool isUsableAssistSlot(AssistSlot slot)
 vector<AssistSlot> slotsForAssistCount(size_t count)
 {
     if (count == 0) return {};
-    if (count == 1) return {AssistSlot::COVER_MID};
+    // With a single supporting striker (e.g. 2-striker / 3v3 attack), use
+    // SHADOW_SUPPORT so the teammate offers a forward/lateral passing outlet
+    // in midfield/attack while automatically retreating when ball.x < dangerBoundary.
+    if (count == 1) return {AssistSlot::SHADOW_SUPPORT};
     if (count == 2) return {AssistSlot::COVER_MID, AssistSlot::SHADOW_SUPPORT};
     if (count == 3) {
         return {

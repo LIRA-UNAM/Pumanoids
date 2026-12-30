@@ -18,6 +18,14 @@ void require(bool condition, const char *message)
 
 std::array<policy::Slot, 4> activeSlots(std::size_t assistCount)
 {
+    if (assistCount == 1) {
+        return {
+            policy::SHADOW_SUPPORT,
+            policy::NONE,
+            policy::NONE,
+            policy::NONE,
+        };
+    }
     std::array<policy::Slot, 4> slots{
         policy::COVER_MID,
         policy::NONE,

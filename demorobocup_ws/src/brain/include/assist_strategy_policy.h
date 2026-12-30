@@ -110,8 +110,10 @@ inline Point rawShadowTarget(const Point &ball, int side, const Field &field)
             std::max(field.length / 2.0 - dangerBoundary, 0.5),
         0.0,
         1.0);
-    const double forwardLead = field.length *
-        (0.005 + 0.015 * attackProgress);
+    const double forwardLead = std::clamp(
+        field.length * (0.06 + 0.06 * attackProgress),
+        0.55,
+        1.60);
     const Point wideSupport{
         ball.x + forwardLead,
         ball.y + safeSide * lateral,
@@ -385,6 +387,10 @@ inline Targets calculateTargets(std::size_t assistCount, const Point &ball,
     };
 
     // Keep the deep anchor stable. Dynamic support slots actively unmark from defenders.
+    if (assistCount == 1) {
+        place(SHADOW_SUPPORT, true);
+        return targets;
+    }
     if (assistCount >= 3) place(ANCHOR_COVER, false);
     if (assistCount >= 2) place(SHADOW_SUPPORT, true);
     place(COVER_MID, false);
