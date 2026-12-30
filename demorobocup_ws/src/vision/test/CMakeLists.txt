@@ -38,13 +38,21 @@ add_executable(test_color_classifier test_color_classifier.cpp)
 target_link_libraries(test_color_classifier booster_vision_base pthread yolov8_model
 )
 
+add_executable(test_onnx_end2end model/test_onnx_end2end.cpp)
+target_link_libraries(test_onnx_end2end yolov8_model pthread
+                                        gtest
+                                        gtest_main
+)
+
 add_test(NAME utest_utils COMMAND test_utils)
 add_test(NAME utest_intrin COMMAND test_intrin)
 add_test(NAME utest_data_syncer COMMAND test_data_syncer)
 add_test(NAME utest_ball_pose_estimator COMMAND test_ball_pose_estimator)
 add_test(NAME utest_yolov8 COMMAND test_yolov8 ${PROJECT_SOURCE_DIR}/config/vision.yaml ${PROJECT_SOURCE_DIR}/test/imgs/detection/raw.jpg)
+add_test(NAME utest_onnx_end2end COMMAND test_onnx_end2end ${PROJECT_SOURCE_DIR}/model ${PROJECT_SOURCE_DIR}/test/imgs/detection/pumasim_sample.jpg)
 
 install(TARGETS test_yolov8
+                test_onnx_end2end
                 test_utils
                 test_intrin
                 test_data_syncer

@@ -63,9 +63,9 @@ def handle_configuration(context, *args, **kwargs):
             except PackageNotFoundError:
                 pass
         if not detection_model_path:
-            params['detection_model_path'] = 'model/sim_data_det_0126.onnx'
+            params['detection_model_path'] = 'model/yolov8_det_sim.onnx'
         if not segmentation_model_path:
-            params['segmentation_model_path'] = 'model/sim_data_seg_0126.onnx'
+            params['segmentation_model_path'] = 'model/yolov8_seg_sim.onnx'
         if not camera_type:
             params['camera_type'] = 'realsense'
         if not camera_info_topic:

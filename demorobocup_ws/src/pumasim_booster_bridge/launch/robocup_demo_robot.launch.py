@@ -374,11 +374,11 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument("vision_config_file", default_value=""),
             DeclareLaunchArgument(
                 "detection_model_path",
-                default_value="model/sim_data_det_0126.onnx",
+                default_value="model/yolov8_det_sim.onnx",
             ),
             DeclareLaunchArgument(
                 "segmentation_model_path",
-                default_value="model/sim_data_seg_0126.onnx",
+                default_value="model/yolov8_seg_sim.onnx",
             ),
             OpaqueFunction(function=_launch_robot_stack),
         ]

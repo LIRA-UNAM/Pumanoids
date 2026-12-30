@@ -1,6 +1,6 @@
 # Estado Actual del Demo (`Pumanoids` + `PumaSim`)
 
-- **Rama `Pumanoids`:** `upgrade_demo_pumasim` (commit base `db58eb2` + mejoras locales de Fases 1–6 listas para revisión)
+- **Rama `Pumanoids`:** `upgrade_demo_pumasim` (Fases 1–6 tácticas + integración de modelos de visión v2 YOLOv8/YOLO26)
 - **Rama `PumaSim` alineada:** `restructuring_world` (commit `0c37eed`, `85/85` pytest PASS)
 - **Documentación detallada:** [TACTICS_PASS_AND_PATH_PLANNING.md](TACTICS_PASS_AND_PATH_PLANNING.md) · [SIMULATION.md](../SIMULATION.md) · [GOALKEEPER.md](../GOALKEEPER.md)
 
@@ -17,7 +17,8 @@
 | Regresión Portero `v2` T1 (`robocup_msl_2026`, `mujoco_loc=true`) | **PASS** | `rgb=14`, `det=13`, `ball_det=6`, `cmd_vel=13`, `telemetry=69`, `engine=v2`, `available_skills=[]`. |
 | Validación táctica en vivo **T1** (`validate_tactics_pumasim.py --robot-type t1`, `robocup_msl_2026` 14×9 m) | **8/8 PASS** (`exit 0`) | `S1 KICKOFF`: `0.816 rad` (`[2.37, 2.63]`) · `S2 tiro despejado`: `[6.95, -0.05]` (`aims_into_goal=true`) · `S3 THROW_IN`: `-1.790 rad` (`aims_into_goal=false`) · `S4 pase+jitter`: `7/11`, `[3.55, 2.57]`, **`0` oscilaciones** · `S5 regate`: `-0.725 rad` · `S6 anti ping-pong`: `last_passer_id=2`, `pass_receiver_id=0`, `0` rebotes · `S7 path+cost`: `max_abs_xy=[2.20, 3.95]` dentro de `[7.0, 4.5]`, costo `7.39 vs 2.47` (`blue_2` líder) · `S8 portero GOAL_KICK`: `0.618 rad` con com → `-0.224 rad` sin com (`esperado -0.222 rad`). |
 | Validación táctica en vivo **K1** (`validate_tactics_pumasim.py --robot-type k1`, `robocup_kid_2026` 9×6 m) | **8/8 PASS** | `S1 KICKOFF`: `0.896 rad` (`[1.54, 2.03]`) · `S2 tiro despejado`: `[4.46, -0.03]` (`aims_into_goal=true`) · `S3 THROW_IN`: `-1.719 rad` (`aims_into_goal=false`) · `S4 pase+jitter`: `10/11`, `[2.15, 2.00]`, **`0` oscilaciones** · `S5 regate`: `-0.708 rad` · `S6 anti ping-pong`: `last_passer_id=2`, `pass_receiver_id=0`, `0` rebotes · `S7 path+cost`: `max_abs_xy=[0.97, 2.45]` dentro de `[4.5, 3.0]`, costo `6.90 vs 3.57` (`blue_2` líder) · `S8 portero GOAL_KICK`: `0.613 rad` con com → `-0.166 rad` sin com (`esperado -0.169 rad`). |
-| Visión ONNX real (`Opponent` + `SelfLocate` sin GT MuJoCo) | **BLOCKED (externo)** | Pendiente de terminar entrenamiento del nuevo modelo en `LIRA-UNAM/any_Vision` (`sim_data_det_0126.onnx` devuelve `0.0000` en `Opponent` y sub-puntúa cruces `L/T/X`). |
+| `vision` C++ unit tests (`ctest`, excl. `utest_yolov8` GUI) | **5/5 PASS** (`17.4 s`) | `utest_utils`, `utest_intrin`, `utest_data_syncer`, `utest_ball_pose_estimator`, **`utest_onnx_end2end` (8/8 modelos YOLOv8 + YOLO26 det/seg sim/robot)**. |
+| Visión ONNX v2 en vivo (`Opponent` + `SelfLocate` sin GT MuJoCo) | **PASS** (12 corridas `AdultSize` + `KidSize`) | Todos los modelos v2 calibraron desde fuera de la cancha en **`0.07–0.82 s`** (legacy `sim_data_det_0126`: `cal=False`, `Opponent=0%`). Default **`yolov8_det_sim` + `yolov8_seg_sim`**: err `0.13–0.21 m` (`<1.1°`), `Ball 100%` (`0.10–0.13 m` err 3D), `Opponent 83–100%`, `Person FP 0.0%`. Multi-robot rápido **`yolo26_*_sim`**: `7.7–9.3 det FPS` (`0.107 m` en KidSize). Robot real (GPU): **`yolo26_det_robot`** (`F1=0.890` real) + **`yolov8_seg_robot`** (`Line IoU=0.807` real). |
 | Linters heredados (`ament_lint_auto` en `brain`) | **5 FAIL (legacy)** | `flake8`, `lint_cmake`, `pep257`, `uncrustify` y `xmllint` sobre archivos originales de Booster (`demo.xml`, etc.). |
 
 ---
@@ -42,7 +43,5 @@
 
 ## 3. Pendientes reales (bloqueadores externos)
 
-1. **Integrar los modelos entrenados en `LIRA-UNAM/any_Vision`:**
-   - Reemplazar `sim_data_det_0126.onnx` y `sim_data_seg_0126.onnx` (y añadir parser `[1, 300, 6]` / `[1, N, 6+32]` en `vision_node` si se elige YOLO26).
-   - Re-ejecutar `SelfLocateEnterField` y los escenarios de pase/evasión con `enable_vision:=true` y `use_mujoco_localization:=false`.
+1. **Despliegue de YOLO26 en TensorRT (robot físico Orin):** el backend ONNX (`detection_impl.cpp`, `segmentation_impl.cpp`) ya soporta YOLOv8 y YOLO26 automáticamente; en el robot físico con TensorRT (`trt/impl.cpp`) los modelos `yolov8_det_robot` + `yolov8_seg_robot` son compatibles de inmediato, y queda opcional añadir parser `[1, N, 6]` en `trt/impl.cpp` para `yolo26_det_robot`.
 2. **Integrar skills de patada RL (`visual_kick`) y levantamiento (`getup`) en `PumaSim` (`restructuring_world`):** actualmente `available_skills: []` en `restructuring_world` (el puente devuelve `SERVER_REFUSED` honestamente y `brain` usa caminata/patada estándar).

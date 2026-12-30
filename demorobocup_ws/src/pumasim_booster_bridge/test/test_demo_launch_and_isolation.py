@@ -1192,8 +1192,8 @@ def test_native_launches_sim_flag_and_physical_defaults() -> None:
         vis_launch, {"sim": "true", "robot_name": "blue_1", "robot_type": "t1"}
     )
     vis_params = vis_sim[0]["param_dicts"][0]
-    assert vis_params["detection_model_path"] == "model/sim_data_det_0126.onnx"
-    assert vis_params["segmentation_model_path"] == "model/sim_data_seg_0126.onnx"
+    assert vis_params["detection_model_path"] == "model/yolov8_det_sim.onnx"
+    assert vis_params["segmentation_model_path"] == "model/yolov8_seg_sim.onnx"
     assert vis_params["use_sim_time"] is True
     assert vis_params["camera_info_topic"] == "/blue_1/camera/camera_info"
     assert ("/boostercamera/head/rgb/camera_info", "/blue_1/camera/camera_info") in vis_sim[0]["remappings"]

@@ -83,9 +83,11 @@ the supervisor. See the [scenario and field examples](../../SIMULATION.md#field-
 - Simulation build profile notes (`./scripts/build.sh --sim`):
   - Physical robot builds keep defaults (`ENABLE_TENSORRT=ON` in `vision`, `ENABLE_RERUN=ON` and `ENABLE_BOOSTER_INTERNAL_SDK=ON` in `brain`).
   - Simulation builds enable `ENABLE_ONNX=ON` in `vision` and `PUMASIM_SIMULATION_PROFILE=ON` in `brain` (disables private `booster_internal`; `RobotClient::walkMode()` returns `-1` with an explicit error log instead of stubbing private internal APIs).
-  - ONNX simulation models bundled in `demorobocup_ws/src/vision/model/`:
-    - Detection: `sim_data_det_0126.onnx` (`sha256: 4410f041...`, `320x320` FP32 input, `CPUExecutionProvider`)
-    - Segmentation: `sim_data_seg_0126.onnx` (`sha256: fdcfa2cb...`, `320x320` FP32 input, `CPUExecutionProvider`)
+  - ONNX v2 models bundled in `demorobocup_ws/src/vision/model/` (trained in `LIRA-UNAM/any_Vision`):
+    - Simulation defaults (`480x480` Nano, best 1v1/2v2 CPU accuracy & consistency): `yolov8_det_sim.onnx` and `yolov8_seg_sim.onnx`.
+    - Fast multi-robot CPU simulation (`480x480` Nano, ~2x higher FPS): `yolo26_det_sim.onnx` and `yolo26_seg_sim.onnx`.
+    - Real-robot GPU/TensorRT tier (`640x640` Small): `yolo26_det_robot.onnx` (highest real-world detection F1 = `0.890`) + `yolov8_seg_robot.onnx` (highest real-world line mask IoU = `0.807`), alongside `yolov8_det_robot.onnx` and `yolo26_seg_robot.onnx`.
+    - **Automatic YOLOv8 & YOLO26 ONNX support:** `vision`'s ONNX backend (`detection_impl.cpp`, `segmentation_impl.cpp`) auto-detects both standard YOLOv8 (`[1, 4+C, N]`, `[1, 4+C+32, N]`) and end-to-end NMS-free YOLO26 (`[1, N, 6]`, `[1, N, 38]`) outputs. Override via `detection_model_path:=model/<det>.onnx segmentation_model_path:=model/<seg>.onnx`.
 - `brain` prints high-volume console status in its startup burst; keep process logs directed to a terminal or log file rather than an un-drained small pipe.
 
 ## Running Python Scripts & Tests with `uv`

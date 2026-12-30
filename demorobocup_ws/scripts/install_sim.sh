@@ -411,8 +411,8 @@ else
   fi
 fi
 
-# Verify both ONNX simulation models used by vision/launch/launch.py
-for model_rel in "src/vision/model/sim_data_det_0126.onnx" "src/vision/model/sim_data_seg_0126.onnx"; do
+# Verify both default ONNX simulation models used by vision/launch/launch.py
+for model_rel in "src/vision/model/yolov8_det_sim.onnx" "src/vision/model/yolov8_seg_sim.onnx"; do
   model_path="${WS_ROOT}/${model_rel}"
   if [[ ! -f "$model_path" ]]; then
     mark_missing "Missing ONNX model: ${model_path}" \

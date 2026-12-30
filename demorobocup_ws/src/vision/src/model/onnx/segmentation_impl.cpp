@@ -91,108 +91,160 @@ std::vector<booster_vision::SegmentationRes> YoloV8SegmentorONNX::InferenceImpl(
     std::vector<int64_t> det_dims = det_info.GetShape();
     auto *det_output = output_tensors[0].GetTensorMutableData<T>();
 
-    constexpr int kMaskDims = 32;
-    const int num_channels = static_cast<int>(det_dims[1]);
-    const int num_anchors = static_cast<int>(det_dims[2]);
-    const int num_classes = num_channels - 4 - kMaskDims;
-    if (num_classes <= 0) {
-        throw std::runtime_error("unexpected segmentation output channel count: " + std::to_string(num_channels));
-    }
-
     Ort::TypeInfo proto_type_info = output_tensors[1].GetTypeInfo();
     auto proto_info = proto_type_info.GetTensorTypeAndShapeInfo();
     std::vector<int64_t> proto_dims = proto_info.GetShape();
     auto *proto_output = output_tensors[1].GetTensorMutableData<T>();
+
+    if (det_dims.size() != 3 || proto_dims.size() != 4) {
+        throw std::runtime_error(
+            "unexpected segmentation ONNX output ranks: det=" + std::to_string(det_dims.size()) +
+            ", proto=" + std::to_string(proto_dims.size()));
+    }
+
+    const int mask_dims = static_cast<int>(proto_dims[1]);
     const int mask_height = static_cast<int>(proto_dims[2]);
     const int mask_width = static_cast<int>(proto_dims[3]);
-
-    cv::Mat raw_data;
-    if (element_type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
-        raw_data = cv::Mat(num_channels, num_anchors, CV_16F, det_output);
-        raw_data.convertTo(raw_data, CV_32F);
-    } else {
-        raw_data = cv::Mat(num_channels, num_anchors, CV_32F, det_output);
-    }
-    raw_data = raw_data.t();
+    const int dim1 = static_cast<int>(det_dims[1]);
+    const int dim2 = static_cast<int>(det_dims[2]);
 
     cv::Mat proto_data;
     if (element_type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
-        proto_data = cv::Mat(kMaskDims, mask_height * mask_width, CV_16F, proto_output);
+        proto_data = cv::Mat(mask_dims, mask_height * mask_width, CV_16F, proto_output);
         proto_data.convertTo(proto_data, CV_32F);
     } else {
-        proto_data = cv::Mat(kMaskDims, mask_height * mask_width, CV_32F, proto_output);
+        proto_data = cv::Mat(mask_dims, mask_height * mask_width, CV_32F, proto_output);
     }
 
     std::vector<int> class_ids;
     std::vector<float> confidences;
     std::vector<cv::Rect> boxes;
     std::vector<std::vector<float>> mask_coeffs;
+    std::vector<int> selected_indices;
 
-    auto *data = reinterpret_cast<float *>(raw_data.data);
     const float resize_scale =
         (img_width >= img_height)
             ? (img_width / static_cast<float>(model_input_size_.width))
             : (img_height / static_cast<float>(model_input_size_.height));
 
-    for (int i = 0; i < num_anchors; ++i) {
-        float *row = data + i * num_channels;
-        float *class_scores = row + 4;
-        cv::Mat scores(1, num_classes, CV_32FC1, class_scores);
-        cv::Point class_id;
-        double max_class_score = 0.0;
-        cv::minMaxLoc(scores, nullptr, &max_class_score, nullptr, &class_id);
+    const auto make_clamped_box = [&](float x1, float y1, float x2, float y2, cv::Rect &out_box) -> bool {
+        const int left = std::clamp(static_cast<int>(std::floor(x1 * resize_scale)), 0, img_width - 1);
+        const int top = std::clamp(static_cast<int>(std::floor(y1 * resize_scale)), 0, img_height - 1);
+        const int right = std::clamp(static_cast<int>(std::ceil(x2 * resize_scale)), 0, img_width);
+        const int bottom = std::clamp(static_cast<int>(std::ceil(y2 * resize_scale)), 0, img_height);
+        const int width = right - left;
+        const int height = bottom - top;
+        if (width < 3 || height < 3) {
+            return false;
+        }
+        out_box = cv::Rect(left, top, width, height);
+        return true;
+    };
 
-        if (max_class_score > confidence_) {
-            const float x = row[0];
-            const float y = row[1];
-            const float w = row[2];
-            const float h = row[3];
+    // End-to-end NMS-free segmentation format (e.g. YOLO26-seg):
+    // [1, N, 6 + mask_dims] = [x1, y1, x2, y2, score, class_id, coeff_0..coeff_{M-1}]
+    const bool is_end2end = (dim2 == 6 + mask_dims && dim1 > dim2);
+    if (is_end2end) {
+        cv::Mat raw_data;
+        if (element_type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+            raw_data = cv::Mat(dim1, dim2, CV_16F, det_output);
+            raw_data.convertTo(raw_data, CV_32F);
+        } else {
+            raw_data = cv::Mat(dim1, dim2, CV_32F, det_output);
+        }
 
-            int left = std::max(0, std::min(static_cast<int>((x - 0.5f * w) * resize_scale), img_width - 1));
-            int top = std::max(0, std::min(static_cast<int>((y - 0.5f * h) * resize_scale), img_height - 1));
-            int right = std::min(img_width, static_cast<int>((x + 0.5f * w) * resize_scale));
-            int bottom = std::min(img_height, static_cast<int>((y + 0.5f * h) * resize_scale));
-            int width = right - left;
-            int height = bottom - top;
+        const int max_class_id = static_cast<int>(YoloV8Segmentor::kClassLabels.size());
+        const auto *data = reinterpret_cast<const float *>(raw_data.data);
+        for (int i = 0; i < dim1; ++i) {
+            const float *row = data + i * dim2;
+            const float score = row[4];
+            if (score <= confidence_) {
+                continue;
+            }
+            const int cls_id = static_cast<int>(std::lround(row[5]));
+            if (cls_id < 0 || cls_id >= max_class_id) {
+                continue;
+            }
+            cv::Rect box;
+            if (!make_clamped_box(row[0], row[1], row[2], row[3], box)) {
+                continue;
+            }
+            const int idx = static_cast<int>(boxes.size());
+            boxes.push_back(box);
+            confidences.push_back(score);
+            class_ids.push_back(cls_id);
+            mask_coeffs.emplace_back(row + 6, row + 6 + mask_dims);
+            selected_indices.push_back(idx);
+        }
+    } else {
+        // Standard anchor-free segmentation format (e.g. YOLOv8-seg):
+        // [1, 4 + num_classes + mask_dims, num_anchors]
+        const int num_channels = dim1;
+        const int num_anchors = dim2;
+        const int num_classes = num_channels - 4 - mask_dims;
+        if (num_classes <= 0 || num_anchors <= 0) {
+            throw std::runtime_error(
+                "unexpected segmentation ONNX output shape: [1, " + std::to_string(dim1) +
+                ", " + std::to_string(dim2) + "]");
+        }
 
-            if (width >= 3 && height >= 3) {
-                boxes.emplace_back(left, top, width, height);
-                confidences.push_back(static_cast<float>(max_class_score));
-                // Single-class line segmentation models (e.g. sim_data_seg_0126.onnx) emit 1 score
-                // representing field lines (class_id 1 in kClassLabels = {"CircleLine", "Line"}).
-                const int mapped_class = (num_classes == 1 && YoloV8Segmentor::kClassLabels.size() > 1)
-                    ? 1
-                    : class_id.x;
-                class_ids.push_back(mapped_class);
-                mask_coeffs.emplace_back(row + 4 + num_classes, row + 4 + num_classes + kMaskDims);
+        cv::Mat raw_data;
+        if (element_type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+            raw_data = cv::Mat(num_channels, num_anchors, CV_16F, det_output);
+            raw_data.convertTo(raw_data, CV_32F);
+        } else {
+            raw_data = cv::Mat(num_channels, num_anchors, CV_32F, det_output);
+        }
+        raw_data = raw_data.t();
+
+        auto *data = reinterpret_cast<float *>(raw_data.data);
+        for (int i = 0; i < num_anchors; ++i) {
+            float *row = data + i * num_channels;
+            float *class_scores = row + 4;
+            cv::Mat scores(1, num_classes, CV_32FC1, class_scores);
+            cv::Point class_id;
+            double max_class_score = 0.0;
+            cv::minMaxLoc(scores, nullptr, &max_class_score, nullptr, &class_id);
+
+            if (max_class_score > confidence_) {
+                const float x = row[0];
+                const float y = row[1];
+                const float w = row[2];
+                const float h = row[3];
+
+                cv::Rect box;
+                if (make_clamped_box(x - 0.5f * w, y - 0.5f * h, x + 0.5f * w, y + 0.5f * h, box)) {
+                    boxes.push_back(box);
+                    confidences.push_back(static_cast<float>(max_class_score));
+                    // Single-class line segmentation models (e.g. sim_data_seg_0126.onnx) emit 1 score
+                    // representing field lines (class_id 1 in kClassLabels = {"CircleLine", "Line"}).
+                    const int mapped_class = (num_classes == 1 && YoloV8Segmentor::kClassLabels.size() > 1)
+                        ? 1
+                        : class_id.x;
+                    class_ids.push_back(mapped_class);
+                    mask_coeffs.emplace_back(row + 4 + num_classes, row + 4 + num_classes + mask_dims);
+                }
             }
         }
+
+        cv::dnn::NMSBoxes(boxes, confidences, confidence_, nms_threshold_, selected_indices);
     }
 
-    std::vector<int> nms_results;
-    cv::dnn::NMSBoxes(boxes, confidences, confidence_, nms_threshold_, nms_results);
-
     std::vector<booster_vision::SegmentationRes> results;
-    results.reserve(nms_results.size());
-    const auto *proto_ptr = reinterpret_cast<const float *>(proto_data.data);
+    results.reserve(selected_indices.size());
 
-    for (int idx : nms_results) {
+    for (int idx : selected_indices) {
         booster_vision::SegmentationRes result;
         result.bbox = boxes[idx];
         result.class_id = class_ids[idx];
         result.confidence = confidences[idx];
         result.class_name = YoloV8Segmentor::kClassLabels[class_ids[idx]];
 
-        cv::Mat mask_mat(mask_height, mask_width, CV_32FC1);
-        for (int y = 0; y < mask_height; ++y) {
-            for (int x = 0; x < mask_width; ++x) {
-                float val = 0.0f;
-                for (int c = 0; c < kMaskDims; ++c) {
-                    val += mask_coeffs[idx][c] * proto_ptr[c * mask_height * mask_width + y * mask_width + x];
-                }
-                mask_mat.at<float>(y, x) = 1.0f / (1.0f + std::exp(-val));
-            }
-        }
+        cv::Mat coeff_mat(1, mask_dims, CV_32FC1, mask_coeffs[idx].data());
+        cv::Mat mask_flat = coeff_mat * proto_data;
+        cv::Mat mask_mat = mask_flat.reshape(1, mask_height);
+        cv::exp(-mask_mat, mask_mat);
+        mask_mat = 1.0f / (1.0f + mask_mat);
 
         cv::resize(mask_mat, mask_mat, model_input_size_, 0, 0, cv::INTER_LINEAR);
 
