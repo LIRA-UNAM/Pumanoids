@@ -181,6 +181,7 @@ def _launch_robot_stack(context):
     tree = LaunchConfiguration("tree").perform(context)
     det_model = LaunchConfiguration("detection_model_path").perform(context).strip()
     seg_model = LaunchConfiguration("segmentation_model_path").perform(context).strip()
+    enable_visual_kick_arg = LaunchConfiguration("enable_visual_kick").perform(context).strip()
 
     bridge_share = get_package_share_directory("pumasim_booster_bridge")
     vision_overlay = os.path.join(bridge_share, "config", f"vision_{robot_type}.yaml")
@@ -303,6 +304,10 @@ def _launch_robot_stack(context):
 
         if player_start_pos:
             instance_brain_params["game.player_start_pos"] = player_start_pos
+        if enable_visual_kick_arg:
+            vk_on = _as_bool(enable_visual_kick_arg, "enable_visual_kick")
+            instance_brain_params["strategy.enable_auto_visual_kick"] = vk_on
+            instance_brain_params["strategy.open_play_pass.allow_visual_kick"] = vk_on
         field = resolve_sim_field(
             scenario=LaunchConfiguration("scenario").perform(context).strip(),
             world=LaunchConfiguration("world").perform(context).strip(),
@@ -379,6 +384,11 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument(
                 "segmentation_model_path",
                 default_value="model/yolov8_seg_sim.onnx",
+            ),
+            DeclareLaunchArgument(
+                "enable_visual_kick",
+                default_value="",
+                description="Optional override ('true'/'false') for strategy.enable_auto_visual_kick and open_play_pass.allow_visual_kick.",
             ),
             OpaqueFunction(function=_launch_robot_stack),
         ]

@@ -3426,6 +3426,18 @@ NodeStatus RLVisionKick::onStart()
     _isDecelerating = false;
     _visionKickStarted = false;
     _pendingRobocupWalk = false;
+    _passKickActive = false;
+    _passKickMinBallRange = 1e9;
+    _passKickStartBallField = {0.0, 0.0, 0.0};
+    {
+        std::lock_guard<std::mutex> cooperationLock(brain->data->cooperationMutex);
+        _passKickActive = brain->data->openPlayPass.active && brain->data->openPlayPass.receiverId > 0;
+    }
+    if (brain->data->ballDetected &&
+        std::isfinite(brain->data->ball.posToField.x) &&
+        std::isfinite(brain->data->ball.posToField.y)) {
+        _passKickStartBallField = brain->data->ball.posToField;
+    }
     _pendingExitReason.clear();
     _extraRoundsUsed = 0;
     _badPoseConsecutiveCount = 0;
@@ -3655,6 +3667,21 @@ NodeStatus RLVisionKick::onRunning()
     brain->get_parameter("strategy.auto_visual_kick.yield_my_cost_min", yieldMyCostMin);
     const bool shouldYield = !nearRealBall && teammateWinsVisualKick &&
         (maxParallel <= 1 || brain->data->tmMyCost > yieldMyCostMin);
+
+    if (std::isfinite(ballRange)) {
+        _passKickMinBallRange = std::min(_passKickMinBallRange, ballRange);
+    }
+    if (_visionKickStarted && _passKickActive && !goalieKick &&
+        std::isfinite(ballRange) && std::isfinite(ballField.x) && std::isfinite(ballField.y)) {
+        const double movedFromStart = std::hypot(
+            ballField.x - _passKickStartBallField.x,
+            ballField.y - _passKickStartBallField.y);
+        if (movedFromStart >= 0.70 || (_passKickMinBallRange <= 0.65 && ballRange >= 1.10)) {
+            return beginExit(format(
+                "open-play pass delivered (moved=%.2fm, range=%.2fm)",
+                movedFromStart, ballRange));
+        }
+    }
 
     const bool elapsedEnough = elapsed > minMsecKick;
     if (brain->tree->getEntry<bool>("ball_out")) return beginExit("ball out");

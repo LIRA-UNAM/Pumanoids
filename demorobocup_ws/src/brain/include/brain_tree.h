@@ -418,6 +418,9 @@ private:
     bool _isDecelerating = false;
     bool _visionKickStarted = false;
     bool _pendingRobocupWalk = false;
+    bool _passKickActive = false;
+    double _passKickMinBallRange = 1e9;
+    Point _passKickStartBallField{0.0, 0.0, 0.0};
     rclcpp::Time _decelStartTime;
     double _decelDurationMs = 500.0;
     int _extraRoundsUsed = 0;
