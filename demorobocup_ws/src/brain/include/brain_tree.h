@@ -195,8 +195,8 @@ public:
     CamScanField(const std::string &name, const NodeConfig &config, Brain *_brain) : SyncActionNode(name, config), brain(_brain) {}
     static BT::PortsList providedPorts() {
         return {
-            InputPort<double>("low_pitch", 0.35, "向下看时的最大 pitch"),
-            InputPort<double>("high_pitch", 0.15, "向上看时的最小 pitch"),
+            InputPort<double>("low_pitch", 0.22, "向下看时的最大 pitch"),
+            InputPort<double>("high_pitch", 0.0, "向上看时的最小 pitch"),
             InputPort<double>("left_yaw", 0.8, "向左看时的最大 yaw"),
             InputPort<double>("right_yaw", -0.8, "向右看时的最小 yaw"),
             InputPort<int>("msec_cycle", 4000, "多少毫秒转一圈"),

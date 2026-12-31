@@ -16,7 +16,11 @@ brain_node:
       head_yaw_limit_left: 1.45
       head_yaw_limit_right: -1.45
       head_pitch_limit_up: -0.34
-      head_pitch_limit_down: 0.52
+      # T1 camera has a fixed 17.2 deg downward mount tilt and narrow 54.4 deg
+      # vertical FOV (fy=467.3). Clamping down-pitch to 0.32 rad (35.5 deg total
+      # tilt) still sees close balls down to ~0.57 m while keeping mid-pitch
+      # markers and opponents in view instead of staring solely at the grass.
+      head_pitch_limit_down: 0.32
     strategy:
       enable_auto_visual_kick: false
       enable_shoot: false

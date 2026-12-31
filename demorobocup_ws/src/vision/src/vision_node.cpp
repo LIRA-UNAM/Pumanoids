@@ -770,6 +770,23 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
     };
     auto estimate_robot_fallen = [&](const booster_vision::DetectionRes &detection,
                                      const vision_interface::msg::DetectedObject &detection_obj) {
+        // Upright robots partially cropped at the camera border produce wide,
+        // shallow bounding boxes (high aspect ratio) and must not trigger
+        // fallen-robot false positives.
+        constexpr int kBorderMarginPx = 6;
+        const int x1 = detection.bbox.x;
+        const int y1 = detection.bbox.y;
+        const int x2 = detection.bbox.x + detection.bbox.width;
+        const int y2 = detection.bbox.y + detection.bbox.height;
+        const bool clippedAtImageBorder =
+            x1 <= kBorderMarginPx ||
+            y1 <= kBorderMarginPx ||
+            x2 >= (color.cols - kBorderMarginPx) ||
+            y2 >= (color.rows - kBorderMarginPx);
+        if (clippedAtImageBorder) {
+            return std::pair<bool, float>(false, 0.0f);
+        }
+
         const float bboxWidth = static_cast<float>(std::max(1, detection.bbox.width));
         const float bboxHeight = static_cast<float>(std::max(1, detection.bbox.height));
         const float aspect = bboxWidth / bboxHeight;
@@ -799,7 +816,7 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
             0.20f * imageHeightScore +
             0.15f * clamp01(detection.confidence));
         const bool fallen = confidence >= 0.65f &&
-            (aspect > 1.05f || projectedHeightScore > 0.5f);
+            (aspect > 1.15f || (projectedHeight > 0.05f && projectedHeightScore > 0.55f));
         return std::pair<bool, float>(fallen, confidence);
     };
     auto project_ground_point = [&](const cv::Point2f &pixel,

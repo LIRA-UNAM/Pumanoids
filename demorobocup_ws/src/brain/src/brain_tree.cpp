@@ -971,8 +971,8 @@ NodeStatus CamTrackBall::tick()
 
 CamFindBall::CamFindBall(const string &name, const NodeConfig &config, Brain *_brain) : SyncActionNode(name, config), brain(_brain)
 {
-    double lowPitch = 1.0;
-    double highPitch = 0.2;
+    double lowPitch = 0.35;
+    double highPitch = 0.0;
     double leftYaw = 1.1;
     double rightYaw = -1.1;
 
@@ -1818,7 +1818,14 @@ NodeStatus Assist::tick() {
         Pose2D targetPose = calcSetPlayStandPose(brain, robotPose, ballPos);
         const double ownGoalX = -fd.length / 2.0;
         const double oppGoalX = fd.length / 2.0;
-        targetPose.x = cap(targetPose.x, oppGoalX - 0.3, ownGoalX + 0.3);
+        // During our own GOAL_KICK, keep strikers cleanly outside our penalty
+        // area so they act as outlet receivers without interfering with the GK.
+        const double minX =
+            (brain->data->realGameSubState == "GOAL_KICK" &&
+             brain->tree->getEntry<string>("player_role") == "striker")
+            ? (ownGoalX + fd.penaltyAreaLength + 0.6)
+            : (ownGoalX + 0.3);
+        targetPose.x = cap(targetPose.x, oppGoalX - 0.3, minX);
         targetPose.y = cap(targetPose.y, fd.width / 2.0 - 0.3, -fd.width / 2.0 + 0.3);
         const double dist = norm(targetPose.x - robotPose.x, targetPose.y - robotPose.y);
         if (dist < distTolerance && fabs(brain->data->ball.yawToRobot) < thetaTolerance) {
@@ -2814,7 +2821,27 @@ NodeStatus StrikerDecide::tick() {
     const bool freeKickExecActive = brain->isFreeKickExecutionActive();
     const bool freeKickPlannedActor = brain->isFreeKickPlannedActor();
     const bool fallenInVisualKickZone = brain->hasFallenRobotInVisualKickZone();
+    // During our own GOAL_KICK, yield ball execution to an active goalkeeper so
+    // strikers hold outlet positions outside our penalty box instead of walking
+    // into the goalkeeper.
+    bool ownGoalKickYieldToGoalie = false;
+    if (brain->data->realGameSubState == "GOAL_KICK" &&
+        brain->data->isFreekickKickingOff &&
+        brain->tree->getEntry<string>("player_role") == "striker") {
+        const auto tmStatuses = brain->data->snapshotTeamStatuses();
+        for (int i = 0; i < HL_MAX_NUM_PLAYERS; ++i) {
+            if (i + 1 == brain->config->playerId) continue;
+            if (tmStatuses[i].isAlive &&
+                (tmStatuses[i].role == "goal_keeper" ||
+                 i + 1 == brain->data->activeGoaliePlayerId ||
+                 i + 1 == brain->data->goalkeeperPlayerId)) {
+                ownGoalKickYieldToGoalie = true;
+                break;
+            }
+        }
+    }
     const bool nearBallVisualKick =
+        !ownGoalKickYieldToGoalie &&
         enableAutoVisualKick &&
         visualKickAllowedForPass &&
         !fallenInVisualKickZone &&
@@ -2824,7 +2851,14 @@ NodeStatus StrikerDecide::tick() {
         visualKickDirectionReady &&
         visualKickNearRealBall(brain);
 
-    if (nearBallVisualKick)
+    if (ownGoalKickYieldToGoalie)
+    {
+        newDecision = "assist";
+        brain->data->tmImInVisualKick = false;
+        color = 0x00FFFFFF;
+        log("own GOAL_KICK: yielding to active goalkeeper");
+    }
+    else if (nearBallVisualKick)
     {
         // 近球是本机的即时优先级，不再受 lead、cost rank 或开球待命分组限制。
         newDecision = "auto_visual_kick";
@@ -4270,10 +4304,16 @@ NodeStatus SelfLocate::tick()
 
     // Guard against ambiguous low-marker jumps (e.g. inside goal net / corners)
     if (mode == "trust_direction" && !headingRealignMode) {
+        const auto &curPose = brain->data->robotPoseToField;
+        const auto &fd = brain->config->fieldDimensions;
         const double jumpDist = std::hypot(
-            res.pose.x - brain->data->robotPoseToField.x,
-            res.pose.y - brain->data->robotPoseToField.y);
-        if (jumpDist > 1.25 && markers.size() < 4) {
+            res.pose.x - curPose.x,
+            res.pose.y - curPose.y);
+        const bool nearOrInsideGoalNet =
+            std::fabs(curPose.x) > fd.length / 2.0 - 0.15 &&
+            std::fabs(curPose.y) < fd.goalWidth / 2.0 + 0.35;
+        if ((jumpDist > 1.25 && markers.size() < 4) ||
+            (nearOrInsideGoalNet && jumpDist > 0.85)) {
             return NodeStatus::SUCCESS;
         }
     }
