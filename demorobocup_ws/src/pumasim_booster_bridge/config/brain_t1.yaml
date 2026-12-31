@@ -30,13 +30,18 @@ brain_node:
         allow_visual_kick: false
         min_distance: 1.6
         max_distance: 6.0
-        lead_distance: 0.35
+        lead_distance: 0.70
+        commit_duration_ms: 5500.0
+        commit_max_ball_range: 1.25
     obstacle_avoidance:
       self_robot_radius: 0.35
       upright_robot_radius: 0.45
+      max_robot_footprint_radius_increase: 0.08
+      robot_path_clearance: 0.10
       fallen_robot_radius: 0.70
       robot_avoidance_speed: 0.85
-      robot_avoidance_min_vy: 0.15
+      robot_avoidance_min_speed: 0.55
+      robot_avoidance_min_vy: 0.35
       avoid_during_chase: true
     rerunLog:
       visual_hz: 20.0
@@ -65,9 +70,9 @@ brain_node:
         theta_tolerance: 0.15
         long_range_threshold: 1.0
         turn_threshold: 0.40
-        vx_limit: 0.75
-        vy_limit: 0.45
-        vtheta_limit: 1.0
+        vx_limit: 0.85
+        vy_limit: 0.75
+        vtheta_limit: 1.10
         avoid_obstacles: false
       blocking:
         dist_to_goalline: 0.55

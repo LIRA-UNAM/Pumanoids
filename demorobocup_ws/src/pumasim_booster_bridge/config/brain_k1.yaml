@@ -82,9 +82,9 @@ brain_node:
         theta_tolerance: 0.15
         long_range_threshold: 1.0
         turn_threshold: 0.40
-        vx_limit: 0.65
-        vy_limit: 0.40
-        vtheta_limit: 0.95
+        vx_limit: 0.80
+        vy_limit: 0.75
+        vtheta_limit: 1.05
         avoid_obstacles: false
       blocking:
         dist_to_goalline: 0.85
@@ -134,8 +134,8 @@ brain_node:
         tracking_yaw_limit: 0.95
         use_teammate_ball_hint: true
         pitch_limit_up: -0.34
-        search_pitch_high: -0.06
-        search_pitch_middle: 0.22
+        search_pitch_high: -0.14
+        search_pitch_middle: 0.20
         search_pitch_low: 0.40
       kick:
         type: "default"

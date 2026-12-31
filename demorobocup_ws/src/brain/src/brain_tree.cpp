@@ -4186,7 +4186,7 @@ NodeStatus SelfLocate::tick()
     {
         int msec = static_cast<int>(brain->msecsSince(brain->data->lastSuccessfulLocalizeTime));
         double maxDriftSpeed = 0.1;                       // m/s
-        double maxDrift = msec / 1000.0 * maxDriftSpeed; // 在这个时间内, odom 最多漂移了多少距离
+        double maxDrift = std::min(1.5, msec / 1000.0 * maxDriftSpeed); // cap drift window near goal/corners
         const double searchSpan = headingRealignMode
             ? std::max(maxDrift, 1.5)
             : maxDrift;
@@ -4266,6 +4266,16 @@ NodeStatus SelfLocate::tick()
             brain->data->lastSuccessfulLocalizeTime = brain->monotonicNow();
         }
         return NodeStatus::SUCCESS;
+    }
+
+    // Guard against ambiguous low-marker jumps (e.g. inside goal net / corners)
+    if (mode == "trust_direction" && !headingRealignMode) {
+        const double jumpDist = std::hypot(
+            res.pose.x - brain->data->robotPoseToField.x,
+            res.pose.y - brain->data->robotPoseToField.y);
+        if (jumpDist > 1.25 && markers.size() < 4) {
+            return NodeStatus::SUCCESS;
+        }
     }
 
     // else 定位成功
