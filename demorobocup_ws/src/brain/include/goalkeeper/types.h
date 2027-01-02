@@ -151,6 +151,18 @@ struct RuntimeState {
     bool currentThreat = false;
     bool heldThreat = false;
     bool predictionActiveThreat = false;
+    bool sightlineOccluded = false;
+    bool occludedThreatHold = false;
+    bool sightlinePeekActive = false;
+    bool teamAssistedThreat = false;
+    double teamPredInterceptY = 0.0;
+    double teamPredTimeToBlock = std::numeric_limits<double>::infinity();
+    double teamPredSpeed = 0.0;
+    Point2D tmBallVel{0.0, 0.0};
+    bool hasLastValidBall = false;
+    Point lastValidBallField{0.0, 0.0, 0.0};
+    Point2D lastValidBallVel{0.0, 0.0};
+    rclcpp::Time lastValidBallTime{0, 0, RCL_ROS_TIME};
     double lastSampleJump = 0.0;
     double lastAllowedSampleJump = 0.0;
     double lastObservationAgeMsec = std::numeric_limits<double>::infinity();

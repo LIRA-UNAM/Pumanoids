@@ -148,7 +148,22 @@ NodeStatus tickBlockingPosition(Brain *brain)
 
     const bool localKnown = brain->tree->getEntry<bool>("ball_location_known");
     const bool tmReliable = brain->tree->getEntry<bool>("tm_ball_pos_reliable");
-    const bool forceCentered = (st.decision == "find" || st.decision == "recover");
+    const auto now = brain->monotonicNow();
+    const double lastBallAgeMs = st.hasLastValidBall
+        ? safeAgeMsec(now, st.lastValidBallTime)
+        : std::numeric_limits<double>::infinity();
+    // If the goalkeeper lost direct ball sight specifically because a robot is standing
+    // directly on the sightline to the last valid ball, keep sightline peek active
+    // instead of retreating back to center behind the blocking robot.
+    const bool occludedFindPeek =
+        (st.decision == "find") &&
+        st.hasLastValidBall &&
+        st.sightlineOccluded &&
+        std::isfinite(lastBallAgeMs) &&
+        lastBallAgeMs >= 0.0 &&
+        lastBallAgeMs <= 4500.0;
+    const bool forceCentered = (st.decision == "recover") ||
+                               (st.decision == "find" && !occludedFindPeek);
 
     BlockingPoseInput in{};
     in.field = brain->config->fieldDimensions;
@@ -157,6 +172,7 @@ NodeStatus tickBlockingPosition(Brain *brain)
     in.limitToGoalMouth = cfg.blockingLimitToGoalMouth;
     in.lateralMargin = cfg.blockingLateralMargin;
     in.forceCentered = forceCentered;
+    in.blockingRobots = gk->collectBlockingRobotsField();
 
     if (localKnown) {
         in.ballField = brain->data->ball.posToField;
@@ -164,11 +180,23 @@ NodeStatus tickBlockingPosition(Brain *brain)
     } else if (tmReliable) {
         in.ballField = brain->data->tmBall.posToField;
         in.ballReliable = true;
+    } else if (occludedFindPeek) {
+        in.ballField = st.lastValidBallField;
+        in.ballReliable = true;
     } else {
         in.ballReliable = false;
+        if (st.decision == "find" && st.hasLastValidBall) {
+            const double lostSec = lastBallAgeMs / 1000.0;
+            if (std::isfinite(lostSec) && lostSec >= 0.0 && lostSec <= 2.5) {
+                in.hasLastKnownBall = true;
+                in.lastKnownBallField = st.lastValidBallField;
+                in.lastKnownBallBlend = 0.55 * (1.0 - lostSec / 2.5);
+            }
+        }
     }
 
     const BlockingPoseResult bp = computeBlockingPose(in);
+    gk->mutableState().sightlinePeekActive = bp.sightlinePeekApplied;
     const Pose2D targetRobot = brain->data->field2robot(bp.targetPose);
     const double dist = std::hypot(
         bp.targetPose.x - in.robotPose.x,
@@ -187,7 +215,17 @@ NodeStatus tickBlockingPosition(Brain *brain)
     ctrl.vyLimit = std::min(cfg.blockingVyLimit, cfg.robotVyLimit);
     ctrl.vthetaLimit = std::min(cfg.blockingVthetaLimit, cfg.robotVthetaLimit);
 
-    const VelocityCommand cmd = computeBlockingVelocity(ctrl);
+    VelocityCommand cmd = computeBlockingVelocity(ctrl);
+    cmd = applyGoalkeeperObstacleRepulsion(
+        cmd,
+        in.robotPose,
+        in.blockingRobots,
+        in.field,
+        0.62,
+        ctrl.vxLimit,
+        ctrl.vxMinLimit,
+        ctrl.vyLimit,
+        ctrl.vthetaLimit);
     brain->client->setVelocity(cmd.vx, cmd.vy, cmd.vtheta, false, false, false);
     return NodeStatus::SUCCESS;
 }
@@ -247,15 +285,39 @@ NodeStatus tickCameraTrackBall(Brain *brain)
 
     st.trackingCentered = false;
 
-    // Mode 2: Local memory target (if frontal when front_only_enabled)
+    // Mode 2: Local memory target (with short velocity extrapolation so camera leads
+    // moving balls across brief robot occlusions instead of staring at a stale point).
     const double camZ = std::max(0.35, brain->config->robotHeight);
     if (localKnown) {
         const auto &b = brain->data->ball;
+        const double localAgeMs = gk->localBallAgeMsec(now);
+        double aimYaw = b.yawToRobot;
+        double aimRange = b.range;
+        Point aimRobot = b.posToRobot;
+        const double velSpd = std::hypot(st.lastValidBallVel.x, st.lastValidBallVel.y);
+        if (st.hasLastValidBall && velSpd >= 0.40 &&
+            std::isfinite(localAgeMs) && localAgeMs >= 0.0 && localAgeMs <= 550.0) {
+            const double dtLead = localAgeMs / 1000.0;
+            const auto &fd = brain->config->fieldDimensions;
+            const double px = std::clamp(
+                b.posToField.x + st.lastValidBallVel.x * dtLead,
+                -fd.length / 2.0,
+                fd.length / 2.0);
+            const double py = std::clamp(
+                b.posToField.y + st.lastValidBallVel.y * dtLead,
+                -fd.width / 2.0,
+                fd.width / 2.0);
+            const Pose2D pr = brain->data->field2robot({px, py, 0.0});
+            if (std::isfinite(pr.x) && std::isfinite(pr.y)) {
+                aimRobot = {pr.x, pr.y, 0.0};
+                aimRange = std::hypot(pr.x, pr.y);
+                aimYaw = std::atan2(pr.y, pr.x);
+            }
+        }
         if (!cfg.cameraFrontOnlyEnabled ||
-            isObjectInFrontSector(b.posToRobot, b.yawToRobot, cfg.cameraTrackingYawLimit)) {
+            isObjectInFrontSector(aimRobot, aimYaw, cfg.cameraTrackingYawLimit)) {
             st.scanActive = false;
             st.cameraMode = "track_local_memory";
-            const double localAgeMs = gk->localBallAgeMsec(brain->monotonicNow());
             const bool recentAerial =
                 std::isfinite(st.estimatedBallZ) && st.estimatedBallZ > 0.34 &&
                 std::isfinite(localAgeMs) && localAgeMs <= 450.0;
@@ -263,7 +325,7 @@ NodeStatus tickCameraTrackBall(Brain *brain)
                 std::isfinite(st.lastSeenBallNormY) && st.lastSeenBallNormY < 0.38 &&
                 std::isfinite(localAgeMs) && localAgeMs <= 450.0;
             const double estZ = recentAerial ? st.estimatedBallZ : 0.11;
-            const double worldPitch = std::atan2(camZ - estZ, std::max(0.15, b.range));
+            const double worldPitch = std::atan2(camZ - estZ, std::max(0.15, aimRange));
             double memPitch = worldPitch;
             if (recentAerial || leftTopOfFrame) {
                 const double basePitch = std::isfinite(st.lastSeenHeadPitch)
@@ -272,31 +334,94 @@ NodeStatus tickCameraTrackBall(Brain *brain)
                 memPitch = std::max(cfg.cameraPitchLimitUp, basePitch - 0.18);
             } else if (std::isfinite(localAgeMs) && localAgeMs <= 350.0 &&
                        std::isfinite(st.lastSeenHeadPitch)) {
-                const double upwardBias = (b.range > 2.0) ? -0.10 : 0.0;
+                const double upwardBias = (aimRange > 2.0) ? -0.10 : 0.0;
                 memPitch = std::max(
                     cfg.cameraPitchLimitUp,
                     std::min(st.lastSeenHeadPitch, worldPitch) + upwardBias);
             }
             sendRateLimitedHeadCommand(
-                brain, memPitch, b.yawToRobot, cfg.cameraMaxPitchRate, cfg.cameraMaxYawRate, true);
+                brain, memPitch, aimYaw, cfg.cameraMaxPitchRate, cfg.cameraMaxYawRate, true);
             return NodeStatus::SUCCESS;
         }
     }
 
-    // Mode 3: Teammate ball hint (guides attention only)
+    // Mode 3: Teammate ball hint (with short velocity extrapolation when teammate sees a moving ball)
     if (tmReliable && cfg.cameraUseTeammateBallHint) {
         const auto &tb = brain->data->tmBall;
+        double aimYaw = tb.yawToRobot;
+        double aimRange = tb.range;
+        Point aimRobot = tb.posToRobot;
+        const double tmVelSpd = std::hypot(st.tmBallVel.x, st.tmBallVel.y);
+        if (tmVelSpd >= 0.40 && std::isfinite(st.tmBallAgeMsec)) {
+            const double dtLead = std::clamp(st.tmBallAgeMsec / 1000.0, 0.0, 0.35);
+            const auto &fd = brain->config->fieldDimensions;
+            const double px = std::clamp(
+                tb.posToField.x + st.tmBallVel.x * dtLead,
+                -fd.length / 2.0,
+                fd.length / 2.0);
+            const double py = std::clamp(
+                tb.posToField.y + st.tmBallVel.y * dtLead,
+                -fd.width / 2.0,
+                fd.width / 2.0);
+            const Pose2D pr = brain->data->field2robot({px, py, 0.0});
+            if (std::isfinite(pr.x) && std::isfinite(pr.y)) {
+                aimRobot = {pr.x, pr.y, 0.0};
+                aimRange = std::hypot(pr.x, pr.y);
+                aimYaw = std::atan2(pr.y, pr.x);
+            }
+        }
         if (!cfg.cameraFrontOnlyEnabled ||
-            isObjectInFrontSector(tb.posToRobot, tb.yawToRobot, cfg.cameraTrackingYawLimit)) {
+            isObjectInFrontSector(aimRobot, aimYaw, cfg.cameraTrackingYawLimit)) {
             st.scanActive = false;
             st.cameraMode = "track_team_hint";
+            const double hintPitch = std::atan2(camZ - 0.11, std::max(0.25, aimRange));
             sendRateLimitedHeadCommand(
-                brain, tb.pitchToRobot, tb.yawToRobot, cfg.cameraMaxPitchRate, cfg.cameraMaxYawRate, true);
+                brain, hintPitch, aimYaw, cfg.cameraMaxPitchRate, cfg.cameraMaxYawRate, true);
             return NodeStatus::SUCCESS;
         }
     }
 
-    // Mode 4: Ball is behind or outside frontal sector -> serpentine recovery scan.
+    // Mode 4a: Focused reacquisition sweep around last-known / extrapolated sector
+    // for the first 1.35 s after ball loss before falling back to full serpentine scan.
+    if (st.hasLastValidBall) {
+        const double lostSec = safeAgeMsec(now, st.lastValidBallTime) / 1000.0;
+        if (std::isfinite(lostSec) && lostSec >= 0.0 && lostSec <= 1.35) {
+            const auto &fd = brain->config->fieldDimensions;
+            const double dtLead = std::min(lostSec, 0.65);
+            const double px = std::clamp(
+                st.lastValidBallField.x + st.lastValidBallVel.x * dtLead,
+                -fd.length / 2.0,
+                fd.length / 2.0);
+            const double py = std::clamp(
+                st.lastValidBallField.y + st.lastValidBallVel.y * dtLead,
+                -fd.width / 2.0,
+                fd.width / 2.0);
+            const Pose2D pr = brain->data->field2robot({px, py, 0.0});
+            if (std::isfinite(pr.x) && std::isfinite(pr.y) && pr.x > -0.25) {
+                const double centerYaw = std::atan2(pr.y, std::max(0.15, pr.x));
+                const auto desired = computeFocusedSearchHeadPose(
+                    centerYaw,
+                    lostSec,
+                    cfg.cameraSearchPitchHigh,
+                    cfg.cameraSearchPitchMiddle,
+                    cfg.cameraSearchYawLimit,
+                    0.48,
+                    1.15);
+                st.scanActive = false;
+                st.cameraMode = "focused_reacquire";
+                sendRateLimitedHeadCommand(
+                    brain,
+                    desired.pitch,
+                    desired.yaw,
+                    cfg.cameraSearchMaxPitchRate,
+                    cfg.cameraSearchMaxYawRate,
+                    false);
+                return NodeStatus::SUCCESS;
+            }
+        }
+    }
+
+    // Mode 4b: Ball is behind or outside frontal sector -> serpentine recovery scan.
     runGoalkeeperSerpentineScan(brain);
     return NodeStatus::SUCCESS;
 }
@@ -307,8 +432,9 @@ NodeStatus tickCameraFindBall(Brain *brain)
     if (brain->data->ballDetected && gk->isLocalBallFresh(brain->monotonicNow())) {
         return NodeStatus::SUCCESS;
     }
-    runGoalkeeperSerpentineScan(brain);
-    return NodeStatus::SUCCESS;
+    // Delegate to tickCameraTrackBall so teammate ball hints (Mode 3) and
+    // focused last-seen reacquisition (Mode 4a) run before full serpentine scan.
+    return tickCameraTrackBall(brain);
 }
 
 NodeStatus tickReadyPosition(Brain *brain)
@@ -347,7 +473,8 @@ NodeStatus GoalieDecide::tick()
     const bool tmReliable = brain->tree->getEntry<bool>("tm_ball_pos_reliable");
     const double localAgeMs = gk->localBallAgeMsec(now);
 
-    const bool recentDirectObs = directBall || localFresh;
+    const bool recentDirectObs =
+        directBall || localFresh || (st.heldThreat && st.occludedThreatHold);
 
     const double rawAgeMs = safeAgeMsec(now, st.rawBall.timePoint);
     const bool recentBehindBall =
@@ -457,6 +584,7 @@ NodeStatus GoalieDecide::tick()
     goalkeeper::DecisionContext dctx{};
     dctx.incomingShot = cfg.predictionEnabled && st.predictionActiveThreat;
     dctx.recentDirectObservation = recentDirectObs;
+    dctx.teamAssistedShot = cfg.predictionEnabled && st.teamAssistedThreat && !directBall;
     dctx.trustworthyBallPosition = localKnown || tmReliable;
     dctx.directBallDetected = directBall;
     dctx.recentBehindBall = recentBehindBall;
@@ -520,7 +648,9 @@ NodeStatus GoalkeeperBlockShot::tick()
     auto &st = gk->mutableState();
     const auto now = brain->monotonicNow();
 
-    if (!cfg.predictionEnabled || !st.predictionActiveThreat) {
+    const bool hasDirectThreat = cfg.predictionEnabled && st.predictionActiveThreat;
+    const bool hasTeamThreat = cfg.predictionEnabled && !hasDirectThreat && st.teamAssistedThreat;
+    if (!hasDirectThreat && !hasTeamThreat) {
         gk->clearBlockTargetCache();
         brain->client->setVelocity(0.0, 0.0, 0.0, false, false, false);
         return NodeStatus::SUCCESS;
@@ -541,6 +671,7 @@ NodeStatus GoalkeeperBlockShot::tick()
         cfg.interceptRobotSpeedMax);
 
     const bool useCachedHold =
+        hasDirectThreat &&
         !st.currentThreat &&
         st.heldThreat &&
         cfg.predictionFreezeTargetDuringHold &&
@@ -549,7 +680,15 @@ NodeStatus GoalkeeperBlockShot::tick()
         now.get_clock_type() == bt.cachedDeadline.get_clock_type() &&
         now <= bt.cachedDeadline;
 
-    if (useCachedHold) {
+    if (hasTeamThreat) {
+        // Occluded goalkeeper pre-positioning on teammate-reported shot: hold the
+        // blocking line strictly inside the goal mouth without charging forward blindly.
+        targetField = {st.blockLineX, std::clamp(st.teamPredInterceptY, -lateralLimit, lateralLimit)};
+        targetTimeSec = std::max(0.0, st.teamPredTimeToBlock);
+        forwardActive = false;
+        frontIntercept = false;
+        bt.targetSource = "team_assisted_prediction";
+    } else if (useCachedHold) {
         targetField = {bt.targetFieldX, bt.targetFieldY};
         targetTimeSec = std::max(0.0, (bt.cachedDeadline - now).nanoseconds() / 1e9);
         forwardActive = bt.forwardInterceptActive;
@@ -674,9 +813,13 @@ NodeStatus GoalkeeperBlockShot::tick()
         ? (frontIntercept ? cfg.interceptFrontVxLimit : cfg.interceptDiagonalVxLimit)
         : (k1AirborneStepBack ? std::max(cfg.blockVxLimit, 0.60) : cfg.blockVxLimit);
 
+    const bool localKnownNow = brain->tree->getEntry<bool>("ball_location_known");
+    const bool tmReliableNow = brain->tree->getEntry<bool>("tm_ball_pos_reliable");
     goalkeeper::BlockShotControlInput bci{};
     bci.targetInRobot = targetRobot;
-    bci.ballYawInRobot = brain->data->ball.yawToRobot;
+    bci.ballYawInRobot = localKnownNow
+        ? brain->data->ball.yawToRobot
+        : (tmReliableNow ? brain->data->tmBall.yawToRobot : 0.0);
     bci.targetTimeSec = targetTimeSec;
     bci.forwardInterceptActive = forwardActive;
     bci.frontIntercept = frontIntercept;

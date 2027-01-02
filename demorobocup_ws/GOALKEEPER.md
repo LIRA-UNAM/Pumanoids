@@ -540,3 +540,26 @@ Brain recibe la posición 3D en `position_projection[0..2]` (`brain.cpp`: actual
     - **Límite físico / de percepción identificado para el último margen de `2–4 cm` en `10/16` y `12/16`**:
       - En **`10/16`** (`9.5 m/s` aéreo desde mediocampo), durante `0.48 s` de sus `0.73 s` totales el balón sube **por encima de la línea del césped/horizonte**. En el mundo actual de `PumaSim` ese fondo es un `skybox` celeste exterior que el detector de simulación no detecta hasta `t ≈ 0.50 s`, dejando solo `0.23 s` de reacción física. En competencia real RoboCup los recintos son **cerrados (indoor)** —el balón aéreo se verá contra muros, gradas, pancartas y techo/luces del pabellón, no contra cielo abierto—, por lo que el paso real de mejora es afinar el detector de simulación con muestras de **balón en el aire sobre fondos indoor** (y, si se desea mayor realismo en `PumaSim`, usar un fondo/recinto cerrado en lugar de `skybox` celeste) junto con inferencia en GPU a `30–60 Hz`.
     - **Nota de reproducibilidad en WSL2**: bajo WSL2 CPU (sin GPU, inferencia ONNX asíncrona y fase de marcha RL), el mismo binario oscila entre `14/16` y `15/16` en los dos tiros al límite físico (`10/16` y `12/16`). La validación estadística de repetibilidad a 30–60 FPS deterministas debe realizarse en Ubuntu nativo con GPU.
+
+---
+
+### Mejoras `v2` para oclusión por robots, pérdida del balón, balón UDP y tiros parcialmente bloqueados
+
+Se incorporaron y validaron 4 mejoras clave sobre el portero `v2` (pruebas unitarias `test_goalkeeper_policies` + `12/12` `brain ctest` PASS + batería en vivo con visión real ONNX `GT=OFF` en `robocup_kid_2026`):
+
+1. **Robots pantalla delante del portero (`perception.h`, `positioning.h`, `control.h`, `goalkeeper_bt_nodes.cpp`)**:
+   - **Asomado lateral adaptativo (`sightline_peek`)**: `computeBlockingPose()` verifica si algún robot detectado o compañero UDP intercepta el segmento `GK → balón` (`isSegmentOccludedByAnyRobot`); de ser así, prueba pasos laterales adaptativos (`0.32 → 0.485 → 0.65 m`, acotados a la boca de portería) y elige el desplazamiento mínimo que despeja la vista. Si `ball_location_known` expira mientras `sightline_occluded == true` (`<= 4.5 s`), `tickBlockingPosition()` mantiene activo el asomado en `find` en lugar de retroceder detrás del robot pantalla.
+   - **Repulsión en área chica (`applyGoalkeeperObstacleRepulsion`)**: desliza lateralmente alrededor de robots cercanos (`< 0.62 m`) sin empujar al portero hacia atrás contra la red (`ownGoalX + 0.30 m`).
+2. **Pérdida de ubicación del balón (`perception.h`, `positioning.h`, `goalkeeper_bt_nodes.cpp`)**:
+   - Extrapolación corta por velocidad en memoria local (`<= 550 ms`) y en pista UDP (`<= 350 ms`).
+   - **Búsqueda focalizada (`focused_reacquire`)**: durante los primeros `1.35 s` tras perder el balón, `CamTrackBall` / `CamFindBall` (delegado a `tickCameraTrackBall`) barre `±0.48 rad` alrededor del último sector extrapolado antes de caer al barrido serpentino de 9 puntos.
+   - **Guardia gradual desde el primer palo**: durante `find` sin oclusión, `computeBlockingPose()` decae el sesgo hacia el último palo conocido (`0.55 → 0` en `2.5 s`) en lugar de abandonar de golpe el lado de la amenaza.
+3. **Balón reportado por compañero UDP (`coordinator.h`, `decision.h`, `goalkeeper_manager.cpp`, `goalkeeper_bt_nodes.cpp`)**:
+   - `bypassProximityWhenLocalUnknown` con piso `blindProximityFloor = 0.25 m`: cuando el portero no conoce el balón localmente (`!ball_location_known`), acepta reportes UDP cercanos (`0.25–1.50 m`) que antes se descartaban por `team_ball_dist_threshold`.
+   - **Predicción asistida por equipo (`tmBallImmTracker_` → `team_assisted_shot`)**: tracker IMM-EKF dedicado para detecciones directas de compañeros (deduplicado para no colapsar velocidad al evaluar UDP de 10 Hz a 100 Hz, con reinicio por impulso de disparo); cuando el portero está ciego (`!directBallDetected`), permite pre-posicionar `BlockShot` estrictamente sobre `blockLineX` dentro de la boca de portería (nunca salir a despejar sin visión directa).
+4. **Predicción de tiros parcialmente bloqueados / ocluidos en vuelo (`perception.h`, `goalkeeper_manager.cpp`)**:
+   - **Retención consciente de oclusión (`occluded_threat_hold`)**: cuando un robot intercepta la visual durante un disparo activo, extiende la retención hasta `min(1350 ms, remToInterceptMs + 180 ms)` mientras el tiempo de llegada previsto no haya expirado.
+   - **Puente IMM tras oclusión**: `resetGapSec = 1.15 s` y `dropoutReappearanceImpulse` ampliado (`dt ∈ [0.18, 0.95] s`, `towardGoalDx >= 0.50 m`, `>= 2.2 m/s`) para reenganchar tiros que reaparecen tras un robot sin reiniciar la trayectoria.
+   - **Supresión de falsos aéreos por solape (`isBoundingBoxOccludedByAny`)**: si el balón se solapa `>= 25%` con la caja de un robot (`Opponent`/`Person`), deshabilita la corrección aérea monocular por tamaño aparente para evitar picos falsos de altura.
+   - **Telemetría añadida en `/brain/goalkeeper/status`**: `sightline_occluded`, `occluded_threat_hold`, `sightline_peek_active`, `team_assisted_threat`, `team_pred_intercept_y`, `team_pred_speed`.
+

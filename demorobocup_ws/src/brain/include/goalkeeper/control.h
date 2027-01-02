@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <vector>
 
 #include "goalkeeper/config.h"
 #include "goalkeeper/types.h"
@@ -184,6 +185,70 @@ inline Point2D clampDefensiveChaseTarget(const Point2D &targetField,
     const double latLimit = std::max(0.2, field.goalWidth / 2.0 + std::max(0.0, lateralMargin));
     const double clampedY = std::clamp(targetField.y, -latLimit, latLimit);
     return {clampedX, clampedY};
+}
+
+inline VelocityCommand applyGoalkeeperObstacleRepulsion(
+    const VelocityCommand &cmd,
+    const Pose2D &robotPose,
+    const std::vector<Point2D> &robotsField,
+    const FieldDimensions &field,
+    double minClearance = 0.62,
+    double vxMax = 0.80,
+    double vxMin = -0.50,
+    double vyLimit = 0.80,
+    double vthetaLimit = 1.00)
+{
+    if (robotsField.empty() || minClearance <= 0.10) {
+        return cmd;
+    }
+    const double c = std::cos(robotPose.theta);
+    const double s = std::sin(robotPose.theta);
+    VelocityCommand out = cmd;
+    const double ownGoalSafeX = -field.length / 2.0 + 0.36;
+
+    for (const auto &r : robotsField) {
+        if (!std::isfinite(r.x) || !std::isfinite(r.y)) continue;
+        const double dxW = r.x - robotPose.x;
+        const double dyW = r.y - robotPose.y;
+        const double dist = std::hypot(dxW, dyW);
+        if (dist < 1e-4 || dist >= minClearance) continue;
+
+        // Obstacle vector in robot frame
+        const double rx = c * dxW + s * dyW;
+        const double ry = -s * dxW + c * dyW;
+        const double ux = rx / dist;
+        const double uy = ry / dist;
+
+        const double inward = out.vx * ux + out.vy * uy;
+        const double weight = std::clamp((minClearance - dist) / minClearance, 0.0, 1.0);
+        if (inward > 0.0) {
+            // Cancel component moving directly into the obstacle
+            out.vx -= inward * ux;
+            out.vy -= inward * uy;
+            // Redirect a fraction tangentially so the goalkeeper glides around the robot
+            const double tx1 = -uy;
+            const double ty1 = ux;
+            const double dotT = out.vx * tx1 + out.vy * ty1;
+            const double signT = (dotT >= 0.0) ? 1.0 : -1.0;
+            out.vx += signT * tx1 * (0.28 * weight);
+            out.vy += signT * ty1 * (0.28 * weight);
+        }
+        if (dist < 0.78 * minClearance) {
+            const double push = 0.45 * weight;
+            out.vx -= push * ux;
+            out.vy -= push * uy;
+        }
+    }
+
+    // Never push the goalkeeper backward into its own goal net
+    const double worldVx = c * out.vx - s * out.vy;
+    if (robotPose.x <= ownGoalSafeX && worldVx < 0.0) {
+        const double worldVy = s * out.vx + c * out.vy;
+        out.vx = s * worldVy;
+        out.vy = c * worldVy;
+    }
+
+    return clampVelocityToRobotLimits(out, vxMax, vxMin, vyLimit, vthetaLimit);
 }
 
 inline std::string resolveEffectiveKickType(const std::string &requestedType,

@@ -73,6 +73,7 @@ public:
     double localBallAgeMsec(const rclcpp::Time &now) const;
     bool isLocalBallFresh(const rclcpp::Time &now) const;
     bool isFieldFilterReady() const;
+    std::vector<Point2D> collectBlockingRobotsField() const;
 
 private:
     void expireStaleLocalPerception(const rclcpp::Time &now);
@@ -84,6 +85,10 @@ private:
     mutable std::mutex obsMutex_;
     std::deque<Observation> observations_;
     ImmBallTracker immTracker_{};
+    ImmBallTracker tmBallImmTracker_{};
+    bool tmLastSelectionDirect_ = false;
+    double lastTmImmObsSec_ = -1.0;
+    Point lastTmImmPos_{};
     int consecutiveBehindFrames_ = 0;
     bool lastBallAerial_ = false;
     double lastBallEstimatedZ_ = 0.11;

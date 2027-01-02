@@ -630,6 +630,51 @@ bool GoalkeeperManager::isFieldFilterReady() const
            std::abs(pose.y) <= fd.width / 2.0 + cfg_.predictionFieldMargin + 1.0;
 }
 
+std::vector<Point2D> GoalkeeperManager::collectBlockingRobotsField() const
+{
+    std::vector<Point2D> out;
+    if (!brain_ || !brain_->data || !brain_->config) return out;
+    const auto now = brain_->monotonicNow();
+
+    // 1. Fresh visually detected robots (opponents + teammates visible in camera)
+    for (const auto &r : brain_->data->getRobots()) {
+        if (r.label != "Opponent" && r.label != "Person") continue;
+        if (!std::isfinite(r.posToField.x) || !std::isfinite(r.posToField.y)) continue;
+        if (std::isfinite(r.range) && r.range < 0.25) continue;
+        const double ageMs = safeMsecDiff(now, r.timePoint);
+        if (std::isfinite(ageMs) && ageMs >= -50.0 && ageMs <= 900.0) {
+            out.push_back({r.posToField.x, r.posToField.y});
+        }
+    }
+
+    // 2. Alive teammates from UDP (covers teammates outside camera FOV or partially missed),
+    // deduplicated within 0.45 m of vision detections.
+    const auto tmSnap = brain_->data->snapshotTeamStatuses();
+    const int numPlayers = std::clamp(brain_->config->numOfPlayers, 1, HL_MAX_NUM_PLAYERS);
+    for (int idx = 0; idx < numPlayers; ++idx) {
+        const int pid = idx + 1;
+        if (pid == brain_->config->playerId) continue;
+        if (brain_->data->penalty[idx] != PENALTY_NONE) continue;
+        const auto &tm = tmSnap[static_cast<std::size_t>(idx)];
+        if (!tm.isAlive) continue;
+        const double ageMs = safeMsecDiff(now, tm.timeLastCom);
+        if (!std::isfinite(ageMs) || ageMs < -50.0 || ageMs > 1500.0) continue;
+        if (!std::isfinite(tm.robotPoseToField.x) || !std::isfinite(tm.robotPoseToField.y)) continue;
+        const Point2D pt{tm.robotPoseToField.x, tm.robotPoseToField.y};
+        bool duplicate = false;
+        for (const auto &existing : out) {
+            if (std::hypot(existing.x - pt.x, existing.y - pt.y) < 0.45) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            out.push_back(pt);
+        }
+    }
+    return out;
+}
+
 double GoalkeeperManager::localBallAgeMsec(const rclcpp::Time &now) const
 {
     if (!brain_ || !brain_->data) return std::numeric_limits<double>::infinity();
@@ -752,6 +797,15 @@ bool GoalkeeperManager::processBallDetections(const std::vector<GameObject> &bal
         acfg.minAerialZ = 0.44;
     }
 
+    std::vector<BoundingBox> recentRobotBoxes;
+    for (const auto &r : brain_->data->getRobots()) {
+        if (r.label != "Opponent" && r.label != "Person") continue;
+        const double rAgeMs = safeMsecDiff(now, r.timePoint);
+        if (std::isfinite(rAgeMs) && rAgeMs >= -50.0 && rAgeMs <= 250.0) {
+            recentRobotBoxes.push_back(r.boundingBox);
+        }
+    }
+
     const double halfWid = brain_->config->fieldDimensions.width / 2.0;
     for (std::size_t i = 0; i < preppedObjs.size(); ++i) {
         auto &cand = preppedObjs[i];
@@ -763,6 +817,12 @@ bool GoalkeeperManager::processBallDetections(const std::vector<GameObject> &bal
             std::isfinite(cand.posToField.y) &&
             std::abs(cand.posToField.y) > halfWid + 0.70;
         if (likelyWallBanner) {
+            continue;
+        }
+        // Guard against partially occluded ground balls overlapping a robot's legs/torso:
+        // clipped ball boxes shrink apparent diameter and must not trigger aerial rescaling.
+        if (!recentRobotBoxes.empty() &&
+            isBoundingBoxOccludedByAny(cand.boundingBox, recentRobotBoxes, 0.25)) {
             continue;
         }
         // If vision_node already produced a 3D monocular aerial ray projection (z > 0.25m),
@@ -871,6 +931,15 @@ bool GoalkeeperManager::processBallDetections(const std::vector<GameObject> &bal
         brain_->updateBallOut();
         recordBallObservation(brain_->data->ball);
         brain_->data->lose_ball = false;
+        state_.hasLastValidBall = true;
+        state_.lastValidBallField = accepted.posToField;
+        state_.lastValidBallTime = now;
+        if (state_.lastPrediction.fitComputed) {
+            state_.lastValidBallVel = {
+                state_.lastPrediction.velocityX,
+                state_.lastPrediction.velocityY,
+            };
+        }
     } else {
         lastBallAerial_ = false;
         state_.aerialBallDetected = false;
@@ -961,20 +1030,20 @@ void GoalkeeperManager::recordBallObservation(const GameObject &ball)
             jump >= 0.22 &&
             (jump / dt) >= 4.4;
         const bool dropoutReappearanceImpulse =
-            dt >= 0.20 &&
-            dt <= 0.75 &&
-            towardGoalDx >= 1.50 &&
-            std::abs(ball.posToField.y) <= (fd.goalWidth / 2.0 + 0.40) &&
-            (jump / dt) >= 5.0;
-        if (dt > 1.0 || (cfg_.predictionContinuityFilterEnabled && jump > allowed)) {
+            dt >= 0.18 &&
+            dt <= 0.95 &&
+            towardGoalDx >= 0.50 &&
+            std::abs(ball.posToField.y) <= (fd.goalWidth / 2.0 + 0.85) &&
+            (jump / dt) >= 2.2;
+        if (dt > 1.25 || (cfg_.predictionContinuityFilterEnabled && jump > allowed && !dropoutReappearanceImpulse)) {
             observations_.clear();
             immTracker_.reset();
         } else if (groundKickImpulse || dropoutReappearanceImpulse) {
             // Reset collapsed/stale EKF covariance on either:
-            // (a) a fast ground kick from rest (>= 4.8 m/s advancing >= 24 cm toward own goal), or
-            // (b) a fast aerial/occluded ball reappearing after a >= 200 ms dropout >= 1.5 m closer
-            //     to own goal (e.g., high lob crossing blue sky above the horizon).
-            // Seeding directly with the (prev, current) pair wins ~150-250 ms of reaction time.
+            // (a) a fast ground kick from rest (>= 4.4 m/s advancing >= 20 cm toward own goal), or
+            // (b) a shot occluded behind a robot or airborne reappearing >= 0.50 m closer to own goal
+            //     after a 0.18-0.95 s dropout (>= 2.2 m/s).
+            // Seeding directly with the (prev, current) pair wins ~150-300 ms of reaction time.
             kickImpulseReset = true;
             kickStartPrev = prev;
             observations_.clear();
@@ -989,6 +1058,7 @@ void GoalkeeperManager::recordBallObservation(const GameObject &ball)
     immCfg.measNoiseBase = cfg_.predictionImmMeasNoiseBase;
     immCfg.measNoisePerMeter = cfg_.predictionImmMeasNoisePerMeter;
     immCfg.maxInterceptStd = cfg_.predictionImmMaxInterceptStd;
+    immCfg.resetGapSec = 1.15;
     if (kickImpulseReset) {
         const double prevRange = std::hypot(
             kickStartPrev.x - brain_->data->robotPoseToField.x,
@@ -1108,13 +1178,14 @@ void GoalkeeperManager::updatePrediction()
             observations_.pop_front();
         }
         if (observations_.empty() && immTracker_.isInitialized() &&
-            (nowSec - immTracker_.lastTimeSec()) > std::max(0.85, maxHistSec)) {
+            (nowSec - immTracker_.lastTimeSec()) > std::max(1.15, maxHistSec)) {
             immTracker_.reset();
         }
         snap.assign(observations_.begin(), observations_.end());
         immSnap = immTracker_;
     }
     state_.recentObservations = snap;
+    const std::vector<Point2D> knownRobots = collectBlockingRobotsField();
 
     PredictionConfig pcfg{};
     pcfg.minSamples = static_cast<std::size_t>(cfg_.predictionMinSamples);
@@ -1146,6 +1217,7 @@ void GoalkeeperManager::updatePrediction()
         immCfg.measNoiseBase = cfg_.predictionImmMeasNoiseBase;
         immCfg.measNoisePerMeter = cfg_.predictionImmMeasNoisePerMeter;
         immCfg.maxInterceptStd = cfg_.predictionImmMaxInterceptStd;
+        immCfg.resetGapSec = 1.15;
         pred = immSnap.predictTrajectory(pcfg, immCfg, &interceptYStd);
         state_.immManeuverProb = immSnap.maneuverProbability();
         state_.interceptYStd = interceptYStd;
@@ -1193,9 +1265,51 @@ void GoalkeeperManager::updatePrediction()
         rawBallAgeMs <= cfg_.perceptionBehindBallHoldMsec &&
         state_.rawBall.range <= cfg_.perceptionBehindBallRecoveryRange;
 
+    // Check whether any detected or teammate robot currently blocks our sightline
+    // to the ball's extrapolated field position (used for occlusion-aware threat hold
+    // and sightline peek unmasking).
+    const auto &gkPose = brain_->data->robotPoseToField;
+    const double lastValidAgeMs = state_.hasLastValidBall
+        ? safeMsecDiff(now, state_.lastValidBallTime)
+        : std::numeric_limits<double>::infinity();
+    const bool hasBallRef =
+        !snap.empty() ||
+        brain_->tree->getEntry<bool>("tm_ball_pos_reliable") ||
+        (state_.hasLastValidBall && std::isfinite(lastValidAgeMs) &&
+         lastValidAgeMs >= -50.0 && lastValidAgeMs <= 4500.0);
+    Point2D expectedBallNow{brain_->data->ball.posToField.x, brain_->data->ball.posToField.y};
+    if (!snap.empty() && std::isfinite(obsAgeSec)) {
+        const double leadSec = std::clamp(obsAgeSec, 0.0, 1.0);
+        expectedBallNow.x = snap.back().x + (pred.fitComputed ? pred.velocityX * leadSec : 0.0);
+        expectedBallNow.y = snap.back().y + (pred.fitComputed ? pred.velocityY * leadSec : 0.0);
+    } else if (brain_->tree->getEntry<bool>("tm_ball_pos_reliable")) {
+        expectedBallNow = {brain_->data->tmBall.posToField.x, brain_->data->tmBall.posToField.y};
+    } else if (state_.hasLastValidBall) {
+        const double leadSec = std::clamp(lastValidAgeMs / 1000.0, 0.0, 0.85);
+        expectedBallNow.x = state_.lastValidBallField.x + state_.lastValidBallVel.x * leadSec;
+        expectedBallNow.y = state_.lastValidBallField.y + state_.lastValidBallVel.y * leadSec;
+    }
+    const bool rayOccluded =
+        hasBallRef &&
+        !knownRobots.empty() &&
+        (isSegmentOccludedByAnyRobot(
+             {gkPose.x, gkPose.y}, expectedBallNow, knownRobots, 0.36, 0.35, 5.50, 0.25) ||
+         (state_.hasLastValidBall && !brain_->data->ballDetected &&
+          isSegmentOccludedByAnyRobot(
+              {gkPose.x, gkPose.y},
+              {state_.lastValidBallField.x, state_.lastValidBallField.y},
+              knownRobots,
+              0.36,
+              0.35,
+              5.50,
+              0.25)));
+    state_.sightlineOccluded = rayOccluded;
+
     state_.currentThreat = currentThreat;
     if (currentThreat) {
         state_.heldThreat = false;
+        state_.occludedThreatHold =
+            rayOccluded && !brain_->data->ballDetected && std::isfinite(obsAgeSec) && obsAgeSec >= 0.12;
         state_.predictionActiveThreat = true;
         state_.interceptPoint = {pred.interceptX, pred.interceptY};
         state_.timeToInterceptSec = remainingSec;
@@ -1224,13 +1338,26 @@ void GoalkeeperManager::updatePrediction()
             (!pred.movingTowardOwnGoal ||
              (pred.reason == "outside_goal" &&
               std::abs(pred.interceptY) > fd.goalWidth / 2.0 + cfg_.predictionGoalMargin + 0.25));
+        const double remToInterceptMs = std::max(0.0, -safeMsecDiff(now, state_.interceptTime));
+        // When a robot blocks our sightline mid-shot (partially blocked shot), extend
+        // activation hold until just past predicted arrival (capped at 1350 ms) so the
+        // goalkeeper never abandons the save target right before the ball emerges.
+        const bool activeShotOccluded =
+            rayOccluded &&
+            !brain_->data->ballDetected &&
+            remToInterceptMs > 0.0 &&
+            remToInterceptMs <= 1600.0;
+        const double effectiveHoldMsec = activeShotOccluded
+            ? std::min(1350.0, std::max(cfg_.predictionActivationHoldMsec, remToInterceptMs + 180.0))
+            : cfg_.predictionActivationHoldMsec;
         const bool withinHold = !state_.ballClearlyBehind &&
                                 !freshContradictsThreat &&
                                 std::isfinite(sinceLastThreatMs) &&
                                 sinceLastThreatMs >= -50.0 &&
-                                sinceLastThreatMs <= cfg_.predictionActivationHoldMsec;
+                                sinceLastThreatMs <= effectiveHoldMsec;
         if (withinHold) {
             state_.heldThreat = true;
+            state_.occludedThreatHold = activeShotOccluded;
             state_.predictionActiveThreat = true;
             const double remHoldSec = std::max(
                 0.0, -safeMsecDiff(now, state_.interceptTime) / 1000.0);
@@ -1240,11 +1367,68 @@ void GoalkeeperManager::updatePrediction()
             brain_->data->ballInterceptTime = state_.interceptTime;
         } else {
             state_.heldThreat = false;
+            state_.occludedThreatHold = false;
             state_.predictionActiveThreat = false;
             state_.timeToInterceptSec = std::numeric_limits<double>::infinity();
             brain_->data->ballWillBreach = false;
             clearBlockTargetCache();
         }
+    }
+
+    // Teammate-assisted shot prediction: when the goalkeeper has no direct ball sight
+    // (e.g. occluded by a robot in front), track direct teammate ball detections in a
+    // separate IMM tracker so we can pre-position onto an incoming shot along the block line.
+    state_.teamAssistedThreat = false;
+    state_.teamPredTimeToBlock = std::numeric_limits<double>::infinity();
+    state_.teamPredSpeed = 0.0;
+    const bool tmReliableNow = brain_->tree->getEntry<bool>("tm_ball_pos_reliable");
+    if (tmReliableNow && tmLastSelectionDirect_) {
+        ImmBallTracker tmImmSnap;
+        {
+            std::lock_guard<std::mutex> lock(obsMutex_);
+            if (tmBallImmTracker_.isInitialized() &&
+                (now.seconds() - tmBallImmTracker_.lastTimeSec()) > 1.20) {
+                tmBallImmTracker_.reset();
+            }
+            tmImmSnap = tmBallImmTracker_;
+        }
+        if (tmImmSnap.isInitialized() && tmImmSnap.sampleCount() >= 2) {
+            PredictionConfig tmPcfg = pcfg;
+            tmPcfg.minSamples = 2;
+            tmPcfg.minSpanSec = 0.08;
+            tmPcfg.minSpeed = std::max(1.25, cfg_.predictionMinSpeed);
+            tmPcfg.minTowardGoalSpeed = std::max(0.90, cfg_.predictionMinTowardGoalSpeed);
+            ImmFilterConfig tmImmCfg{};
+            tmImmCfg.deceleration = cfg_.predictionDeceleration;
+            tmImmCfg.rollAccelNoise = 1.20;
+            tmImmCfg.maneuverAccelNoise = 12.0;
+            tmImmCfg.measNoiseBase = 0.12;
+            tmImmCfg.measNoisePerMeter = 0.025;
+            tmImmCfg.maxInterceptStd = 1.80;
+            tmImmCfg.resetGapSec = 1.20;
+            double tmStdY = 0.0;
+            const PredictionResult tmPred = tmImmSnap.predictTrajectory(tmPcfg, tmImmCfg, &tmStdY);
+            if (tmPred.fitComputed) {
+                state_.tmBallVel = {tmPred.velocityX, tmPred.velocityY};
+                state_.teamPredSpeed = tmPred.speed;
+            }
+            const double tmObsAgeSec = std::max(0.0, now.seconds() - tmImmSnap.lastTimeSec());
+            const double tmRemSec = tmPred.threatensGoal
+                ? (tmPred.timeToBlock - tmObsAgeSec)
+                : std::numeric_limits<double>::infinity();
+            if (!brain_->data->ballDetected &&
+                tmPred.threatensGoal &&
+                tmPred.speed >= 1.35 &&
+                std::isfinite(tmRemSec) &&
+                tmRemSec >= 0.0 &&
+                tmRemSec <= cfg_.predictionMaxTimeToBlock) {
+                state_.teamAssistedThreat = true;
+                state_.teamPredInterceptY = tmPred.interceptY;
+                state_.teamPredTimeToBlock = tmRemSec;
+            }
+        }
+    } else if (!tmReliableNow) {
+        state_.tmBallVel = {0.0, 0.0};
     }
 
     // Clear stale threat history after prolonged ball loss so post_block_clearance is never
@@ -1295,6 +1479,8 @@ bool GoalkeeperManager::selectTeammateBall(const std::vector<TeammateBallCandida
     tcfg.maxObservationAgeMsec = cfg_.teamBallMaxObservationAgeMsec;
     tcfg.minConfidence = cfg_.teamBallConfidenceThreshold;
     tcfg.localProximityThreshold = cfg_.teamBallDistThreshold;
+    tcfg.bypassProximityWhenLocalUnknown = !brain_->tree->getEntry<bool>("ball_location_known");
+    tcfg.blindProximityFloor = 0.25;
     tcfg.continuityFilterEnabled = cfg_.predictionContinuityFilterEnabled;
     tcfg.hasPreviousTmBall = hasTmBallHistory_;
     tcfg.previousTmBallField = lastTmBallPos_;
@@ -1330,8 +1516,60 @@ bool GoalkeeperManager::selectTeammateBall(const std::vector<TeammateBallCandida
         lastTmBallPos_ = sel.ballPosToField;
         lastTmBallTime_ = now;
         hasTmBallHistory_ = true;
+        tmLastSelectionDirect_ = sel.fromDirectDetection;
         state_.tmBallAgeMsec = sel.observationAgeMsec;
         state_.tmBallProviderId = sel.providerId;
+
+        if (!brain_->tree->getEntry<bool>("ball_location_known")) {
+            state_.hasLastValidBall = true;
+            state_.lastValidBallField = sel.ballPosToField;
+            state_.lastValidBallTime = now;
+        }
+        if (sel.fromDirectDetection) {
+            const double obsSec = now.seconds() - std::clamp(sel.observationAgeMsec, 0.0, 500.0) / 1000.0;
+            const double dtTm = (lastTmImmObsSec_ > 0.0) ? (obsSec - lastTmImmObsSec_) : 1.0;
+            const double moveTm = std::hypot(
+                sel.ballPosToField.x - lastTmImmPos_.x,
+                sel.ballPosToField.y - lastTmImmPos_.y);
+            // Deduplicate 100 Hz re-evaluations of the same 10 Hz UDP packet so stationary
+            // duplicate samples never collapse tmBallImmTracker_ velocity toward zero.
+            const bool isNewTmSample =
+                (lastTmImmObsSec_ <= 0.0) ||
+                (dtTm >= 0.045 && (moveTm >= 0.02 || dtTm >= 0.095));
+            if (isNewTmSample) {
+                const double rangeToGk = std::hypot(
+                    sel.ballPosToField.x - brain_->data->robotPoseToField.x,
+                    sel.ballPosToField.y - brain_->data->robotPoseToField.y);
+                ImmFilterConfig tmImmCfg{};
+                tmImmCfg.deceleration = cfg_.predictionDeceleration;
+                tmImmCfg.rollAccelNoise = 1.20;
+                tmImmCfg.maneuverAccelNoise = 12.0;
+                tmImmCfg.measNoiseBase = 0.12;
+                tmImmCfg.measNoisePerMeter = 0.025;
+                tmImmCfg.maxInterceptStd = 1.80;
+                tmImmCfg.resetGapSec = 1.20;
+                std::lock_guard<std::mutex> lock(obsMutex_);
+                // Reset collapsed stationary covariance when teammate reports sudden fast shot
+                // advancing toward own goal from rest.
+                const double towardGoalDx = lastTmImmPos_.x - sel.ballPosToField.x;
+                if (lastTmImmObsSec_ > 0.0 &&
+                    dtTm > 0.04 && dtTm <= 0.45 &&
+                    state_.teamPredSpeed < 0.80 &&
+                    towardGoalDx >= 0.22 &&
+                    (moveTm / dtTm) >= 2.0) {
+                    const double prevRange = std::hypot(
+                        lastTmImmPos_.x - brain_->data->robotPoseToField.x,
+                        lastTmImmPos_.y - brain_->data->robotPoseToField.y);
+                    tmBallImmTracker_.reset();
+                    tmBallImmTracker_.update(
+                        lastTmImmObsSec_, lastTmImmPos_.x, lastTmImmPos_.y, prevRange, false, tmImmCfg);
+                }
+                tmBallImmTracker_.update(
+                    obsSec, sel.ballPosToField.x, sel.ballPosToField.y, rangeToGk, false, tmImmCfg);
+                lastTmImmObsSec_ = obsSec;
+                lastTmImmPos_ = sel.ballPosToField;
+            }
+        }
     } else {
         const double sinceLastMs = safeMsecDiff(now, lastTmBallTime_);
         if (!hasTmBallHistory_ || !std::isfinite(sinceLastMs) ||
@@ -1339,6 +1577,10 @@ bool GoalkeeperManager::selectTeammateBall(const std::vector<TeammateBallCandida
             brain_->tree->setEntry<bool>("tm_ball_pos_reliable", false);
             state_.tmBallAgeMsec = std::numeric_limits<double>::infinity();
             state_.tmBallProviderId = 0;
+            tmLastSelectionDirect_ = false;
+            lastTmImmObsSec_ = -1.0;
+            std::lock_guard<std::mutex> lock(obsMutex_);
+            tmBallImmTracker_.reset();
         }
     }
 
@@ -1456,7 +1698,9 @@ void GoalkeeperManager::onSimClockReset(const rclcpp::Time &now)
         std::lock_guard<std::mutex> lock(obsMutex_);
         observations_.clear();
         immTracker_.reset();
+        tmBallImmTracker_.reset();
     }
+    tmLastSelectionDirect_ = false;
     consecutiveBehindFrames_ = 0;
     lastBallAerial_ = false;
     lastBallEstimatedZ_ = 0.5 * std::max(0.10, cfg_.perceptionBallDiameterM);
@@ -1465,6 +1709,18 @@ void GoalkeeperManager::onSimClockReset(const rclcpp::Time &now)
     state_.currentThreat = false;
     state_.heldThreat = false;
     state_.predictionActiveThreat = false;
+    state_.sightlineOccluded = false;
+    state_.occludedThreatHold = false;
+    state_.sightlinePeekActive = false;
+    state_.teamAssistedThreat = false;
+    state_.teamPredInterceptY = 0.0;
+    state_.teamPredTimeToBlock = std::numeric_limits<double>::infinity();
+    state_.teamPredSpeed = 0.0;
+    state_.tmBallVel = {0.0, 0.0};
+    state_.hasLastValidBall = false;
+    state_.lastValidBallField = {0.0, 0.0, 0.0};
+    state_.lastValidBallVel = {0.0, 0.0};
+    state_.lastValidBallTime = zeroTime;
     state_.postBlockClearance = false;
     state_.timeToInterceptSec = std::numeric_limits<double>::infinity();
     state_.lastThreatTime = zeroTime;
@@ -1609,6 +1865,12 @@ void GoalkeeperManager::publishTelemetryIfDue()
     j["threatens_goal"] = state_.predictionActiveThreat;
     j["prediction_current_threat"] = state_.currentThreat;
     j["prediction_held_threat"] = state_.heldThreat;
+    j["sightline_occluded"] = state_.sightlineOccluded;
+    j["occluded_threat_hold"] = state_.occludedThreatHold;
+    j["sightline_peek_active"] = state_.sightlinePeekActive;
+    j["team_assisted_threat"] = state_.teamAssistedThreat;
+    j["team_pred_intercept_y"] = state_.teamPredInterceptY;
+    j["team_pred_speed"] = state_.teamPredSpeed;
     j["velocity_x"] = pred.velocityX;
     j["velocity_y"] = pred.velocityY;
     j["speed"] = pred.speed;

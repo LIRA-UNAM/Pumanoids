@@ -18,9 +18,11 @@ enum class Decision {
 };
 
 struct DecisionContext {
-    // Only act on incoming shots backed by a recent direct local observation.
+    // Only act on incoming shots backed by a recent direct local observation,
+    // or a high-confidence teammate-assisted shot when the goalkeeper is blind.
     bool incomingShot = false;
     bool recentDirectObservation = false;
+    bool teamAssistedShot = false;
 
     bool trustworthyBallPosition = false;
     bool directBallDetected = false;
@@ -67,6 +69,11 @@ inline DecisionOutput decide(const DecisionContext &ctx)
         ctx.recentDirectObservation &&
         !ctx.recentBehindBall) {
         return {Decision::BlockShot, "incoming_shot"};
+    }
+    if (!ctx.directBallDetected &&
+        ctx.teamAssistedShot &&
+        !ctx.recentBehindBall) {
+        return {Decision::BlockShot, "team_assisted_shot"};
     }
 
     if (ctx.recentBehindBall) {

@@ -386,4 +386,91 @@ inline MonocularAerialResult correctMonocularAerialBall(
     return out;
 }
 
+inline double minRobotClearanceToSegment(const Point2D &origin,
+                                         const Point2D &target,
+                                         const std::vector<Point2D> &robots,
+                                         double minOriginDist = 0.35,
+                                         double maxOriginDist = 3.50,
+                                         double minTargetClearance = 0.28)
+{
+    const double dx = target.x - origin.x;
+    const double dy = target.y - origin.y;
+    const double segLen = std::hypot(dx, dy);
+    if (!std::isfinite(segLen) || segLen < std::max(0.40, minOriginDist + minTargetClearance)) {
+        return std::numeric_limits<double>::infinity();
+    }
+    const double ux = dx / segLen;
+    const double uy = dy / segLen;
+    const double maxProj = std::min(maxOriginDist, segLen - minTargetClearance);
+    double minPerp = std::numeric_limits<double>::infinity();
+    for (const auto &r : robots) {
+        if (!std::isfinite(r.x) || !std::isfinite(r.y)) continue;
+        const double rx = r.x - origin.x;
+        const double ry = r.y - origin.y;
+        const double proj = rx * ux + ry * uy;
+        if (proj < minOriginDist || proj > maxProj) continue;
+        const double perp = std::abs(rx * (-uy) + ry * ux);
+        minPerp = std::min(minPerp, perp);
+    }
+    return minPerp;
+}
+
+inline bool isSegmentOccludedByAnyRobot(const Point2D &origin,
+                                        const Point2D &target,
+                                        const std::vector<Point2D> &robots,
+                                        double occluderRadius = 0.32,
+                                        double minOriginDist = 0.35,
+                                        double maxOriginDist = 3.50,
+                                        double minTargetClearance = 0.28)
+{
+    const double clearance = minRobotClearanceToSegment(
+        origin, target, robots, minOriginDist, maxOriginDist, minTargetClearance);
+    return std::isfinite(clearance) && clearance <= std::max(0.05, occluderRadius);
+}
+
+inline bool isBoundingBoxOccludedByAny(const BoundingBox &ballBox,
+                                       const std::vector<BoundingBox> &robotBoxes,
+                                       double minOverlapFrac = 0.25)
+{
+    const double bw = std::max(0.0, ballBox.xmax - ballBox.xmin);
+    const double bh = std::max(0.0, ballBox.ymax - ballBox.ymin);
+    const double ballArea = bw * bh;
+    if (!std::isfinite(ballArea) || ballArea < 1.0) return false;
+    for (const auto &rb : robotBoxes) {
+        const double ix1 = std::max(ballBox.xmin, rb.xmin);
+        const double iy1 = std::max(ballBox.ymin, rb.ymin);
+        const double ix2 = std::min(ballBox.xmax, rb.xmax);
+        const double iy2 = std::min(ballBox.ymax, rb.ymax);
+        const double inter = std::max(0.0, ix2 - ix1) * std::max(0.0, iy2 - iy1);
+        if (inter / ballArea >= minOverlapFrac) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline HeadPose computeFocusedSearchHeadPose(double centerYaw,
+                                             double elapsedSec,
+                                             double searchPitchHigh,
+                                             double searchPitchMiddle,
+                                             double yawLimit,
+                                             double halfSpanRad = 0.48,
+                                             double periodSec = 1.15)
+{
+    const double safeLimit = std::max(0.10, std::abs(yawLimit));
+    const double safeCenter = std::isfinite(centerYaw)
+        ? std::clamp(centerYaw, -safeLimit, safeLimit)
+        : 0.0;
+    constexpr double kTwoPi = 6.28318530717958647692;
+    const double phase = kTwoPi * std::max(0.0, elapsedSec) / std::max(0.40, periodSec);
+    const double yaw = std::clamp(
+        safeCenter + std::max(0.05, halfSpanRad) * std::sin(phase),
+        -safeLimit,
+        safeLimit);
+    const double pHigh = std::isfinite(searchPitchHigh) ? searchPitchHigh : 0.0;
+    const double pMid = std::isfinite(searchPitchMiddle) ? searchPitchMiddle : 0.20;
+    const double pitch = 0.5 * (pHigh + pMid) + 0.5 * (pMid - pHigh) * std::cos(phase);
+    return {pitch, yaw};
+}
+
 } // namespace goalkeeper

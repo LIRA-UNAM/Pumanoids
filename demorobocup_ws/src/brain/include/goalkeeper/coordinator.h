@@ -66,6 +66,11 @@ struct TeammateBallFilterConfig {
     double maxObservationAgeMsec = 500.0;
     double minConfidence = 65.0;
     double localProximityThreshold = 1.50;
+    // When the goalkeeper has no direct local ball sight (e.g. occluded by a robot
+    // standing in front), accept close teammate reports down to blindProximityFloor
+    // instead of discarding balls inside the penalty box.
+    bool bypassProximityWhenLocalUnknown = false;
+    double blindProximityFloor = 0.25;
 
     bool continuityFilterEnabled = true;
     bool hasPreviousTmBall = false;
@@ -154,7 +159,10 @@ inline TeammateBallSelection selectGoalkeeperTeammateBall(
         const double distToSelf = std::hypot(
             c.ballPosToField.x - cfg.selfPose.x,
             c.ballPosToField.y - cfg.selfPose.y);
-        if (distToSelf <= cfg.localProximityThreshold) {
+        const double effectiveProximity = cfg.bypassProximityWhenLocalUnknown
+            ? std::min(cfg.localProximityThreshold, std::max(0.0, cfg.blindProximityFloor))
+            : cfg.localProximityThreshold;
+        if (distToSelf <= effectiveProximity) {
             continue;
         }
 

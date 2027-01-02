@@ -537,6 +537,168 @@ void testGoalkeeperOutletPassVsCommLoss()
     assert(!noComm.found);
 }
 
+void testSightlinePeekAndObstacleRepulsion()
+{
+    // 1. Robot standing directly on sightline between GK and ball -> peek laterally
+    goalkeeper::BlockingPoseInput in{};
+    in.field = FD_KIDSIZE;
+    in.robotPose = {-3.65, 0.0, 0.0};
+    in.distToGoalline = 0.85;
+    in.limitToGoalMouth = true;
+    in.lateralMargin = 0.18;
+    in.ballReliable = true;
+    in.ballField = {0.0, 0.0, 0.11};
+    in.blockingRobots = {{-2.20, 0.02}};
+
+    auto rPeek = goalkeeper::computeBlockingPose(in);
+    assert(rPeek.sightlinePeekApplied);
+    assert(std::abs(rPeek.targetPose.y) >= 0.25);
+    assert(std::abs(rPeek.targetPose.y) <= FD_KIDSIZE.goalWidth / 2.0 + 0.18 + kEps);
+    assert(!goalkeeper::isSegmentOccludedByAnyRobot(
+        {rPeek.blockLineX, rPeek.targetPose.y}, {0.0, 0.0}, in.blockingRobots, 0.30, 0.35, 3.20, 0.28));
+
+    // Robot off to the side does not trigger unnecessary peek
+    in.blockingRobots = {{-2.20, 1.50}};
+    auto rClear = goalkeeper::computeBlockingPose(in);
+    assert(!rClear.sightlinePeekApplied);
+    assert(std::abs(rClear.targetPose.y) < kEps);
+
+    // 2. Goal-box obstacle repulsion avoids walking into nearby robot without backing into net
+    Pose2D gkPose{-4.14, 0.0, 0.0};
+    std::vector<Point2D> nearby = {{-3.76, 0.0}}; // 0.38 m straight ahead
+    goalkeeper::VelocityCommand rawCmd{0.60, 0.0, 0.0};
+    auto safeCmd = goalkeeper::applyGoalkeeperObstacleRepulsion(
+        rawCmd, gkPose, nearby, FD_KIDSIZE, 0.62, 0.80, -0.50, 0.80, 1.00);
+    // Near own goal line (ownGoalX + 0.36 = -4.14): never push backward into net (vx >= 0),
+    // and add lateral sidestep to clear the blocker.
+    assert(safeCmd.vx >= -1e-6);
+    assert(std::abs(safeCmd.vy) > 0.05);
+}
+
+void testLostBallPostBiasAndFocusedReacquire()
+{
+    goalkeeper::BlockingPoseInput in{};
+    in.field = FD_KIDSIZE;
+    in.robotPose = {-3.65, 0.0, 0.0};
+    in.distToGoalline = 0.85;
+    in.limitToGoalMouth = true;
+    in.lateralMargin = 0.18;
+    in.forceCentered = true;
+    in.ballReliable = false;
+    in.hasLastKnownBall = true;
+    in.lastKnownBallField = {-1.5, 2.2, 0.11};
+    in.lastKnownBallBlend = 0.55;
+
+    auto rBias = goalkeeper::computeBlockingPose(in);
+    assert(rBias.centeredFallback);
+    assert(rBias.targetPose.y > 0.15);
+    assert(rBias.targetPose.theta > 0.05);
+
+    // When blend decays to 0, returns cleanly to center (blockLineX, 0, 0)
+    in.lastKnownBallBlend = 0.0;
+    auto rCenter = goalkeeper::computeBlockingPose(in);
+    assert(std::abs(rCenter.targetPose.y) < kEps);
+    assert(std::abs(rCenter.targetPose.theta) < kEps);
+
+    // Focused reacquire sweep stays centered around last-seen yaw within yaw limits
+    auto p0 = goalkeeper::computeFocusedSearchHeadPose(0.55, 0.0, -0.14, 0.20, 0.90, 0.45, 1.15);
+    auto pQ = goalkeeper::computeFocusedSearchHeadPose(0.55, 1.15 * 0.25, -0.14, 0.20, 0.90, 0.45, 1.15);
+    auto p3Q = goalkeeper::computeFocusedSearchHeadPose(0.55, 1.15 * 0.75, -0.14, 0.20, 0.90, 0.45, 1.15);
+    assert(std::abs(p0.yaw - 0.55) < kEps);
+    assert(pQ.yaw <= 0.90 + kEps && pQ.yaw > p0.yaw);
+    assert(p3Q.yaw < p0.yaw && p3Q.yaw >= 0.05);
+}
+
+void testBlindTeammateCloseBallAndTeamAssistedShot()
+{
+    goalkeeper::TeammateBallFilterConfig cfg{};
+    cfg.selfPose = {-3.65, 0.0, 0.0};
+    cfg.field = FD_KIDSIZE;
+    cfg.fieldFilterReady = true;
+    cfg.localProximityThreshold = 1.50;
+    cfg.blindProximityFloor = 0.25;
+
+    std::vector<goalkeeper::TeammateBallCandidate> cands = {
+        {2, true, true, true, 85.0, 1.5, 40.0, {-2.65, 0.20, 0.11}}, // 1.02 m from GK
+    };
+
+    // When local ball is known, close teammate report is ignored (local wins)
+    cfg.bypassProximityWhenLocalUnknown = false;
+    auto selKnown = goalkeeper::selectGoalkeeperTeammateBall(cands, cfg);
+    assert(!selKnown.found);
+
+    // When GK is blind (e.g. occluded by a front robot), close teammate report is accepted
+    cfg.bypassProximityWhenLocalUnknown = true;
+    auto selBlind = goalkeeper::selectGoalkeeperTeammateBall(cands, cfg);
+    assert(selBlind.found);
+    assert(selBlind.providerId == 2);
+    assert(selBlind.fromDirectDetection);
+
+    // Decision policy: occluded GK triggers BlockShot on team-assisted shot
+    goalkeeper::DecisionContext dctx{};
+    dctx.directBallDetected = false;
+    dctx.trustworthyBallPosition = true;
+    dctx.teamAssistedShot = true;
+    auto dOut = goalkeeper::decide(dctx);
+    assert(dOut.decision == goalkeeper::Decision::BlockShot);
+    assert(dOut.reason == "team_assisted_shot");
+
+    // Safety: rear ball recovery still takes precedence over team-assisted shot
+    dctx.recentBehindBall = true;
+    assert(goalkeeper::decide(dctx).decision == goalkeeper::Decision::Recover);
+}
+
+void testPartialOcclusionAndShotDropoutBridge()
+{
+    // 1. Partial bbox overlap detection (suppresses false aerial scale on clipped balls)
+    BoundingBox ballBox{300.0, 330.0, 220.0, 250.0};
+    std::vector<BoundingBox> overlapRobots = {{280.0, 320.0, 160.0, 340.0}};
+    assert(goalkeeper::isBoundingBoxOccludedByAny(ballBox, overlapRobots, 0.25));
+    std::vector<BoundingBox> separateRobots = {{100.0, 180.0, 160.0, 340.0}};
+    assert(!goalkeeper::isBoundingBoxOccludedByAny(ballBox, separateRobots, 0.25));
+
+    // 2. Ray occlusion ignores kicker standing directly at the ball, detects mid-ray blocker
+    assert(goalkeeper::isSegmentOccludedByAnyRobot({-3.65, 0.0}, {0.5, 0.0}, {{-1.8, 0.10}}, 0.32));
+    assert(!goalkeeper::isSegmentOccludedByAnyRobot({-3.65, 0.0}, {0.5, 0.0}, {{0.45, 0.0}}, 0.32));
+
+    // 3. IMM-EKF bridges a 0.65 s mid-flight occlusion dropout without resetting
+    goalkeeper::ImmBallTracker tracker;
+    goalkeeper::ImmFilterConfig immCfg{};
+    immCfg.deceleration = 0.50;
+    immCfg.resetGapSec = 1.15;
+    goalkeeper::PredictionConfig pcfg{};
+    pcfg.blockLineX = -3.65;
+    pcfg.goalHalfWidth = 1.30;
+    pcfg.goalMargin = 0.15;
+    pcfg.minSamples = 2;
+    pcfg.minSpanSec = 0.025;
+    pcfg.minSpeed = 0.85;
+    pcfg.minTowardGoalSpeed = 0.65;
+    pcfg.deceleration = 0.50;
+
+    // 3 pre-occlusion frames of a diagonal shot (vx=-3.2, vy=+0.45) from x=0.5, y=-0.10
+    double t = 10.0;
+    double x = 0.50, y = -0.10;
+    const double vx = -3.20, vy = 0.45;
+    for (int i = 0; i < 3; ++i) {
+        tracker.update(t, x, y, std::hypot(x + 3.65, y), false, immCfg);
+        t += 0.08;
+        x += vx * 0.08;
+        y += vy * 0.08;
+    }
+    // 0.65 s complete occlusion behind a defender robot
+    t += 0.57;
+    x += vx * 0.57;
+    y += vy * 0.57;
+    // First reappearance frame -> must immediately yield accurate threat without reset
+    tracker.update(t, x, y, std::hypot(x + 3.65, y), false, immCfg);
+    double stdY = 0.0;
+    auto pred = tracker.predictTrajectory(pcfg, immCfg, &stdY);
+    assert(pred.threatensGoal);
+    // True linear intercept: y0 + (vy/vx)*(-3.65 - 0.50) = -0.10 + (0.45/-3.20)*(-4.15) = +0.483 m
+    assert(std::abs(pred.interceptY - 0.483) < 0.18);
+}
+
 } // namespace
 
 int main()
@@ -552,6 +714,10 @@ int main()
     testApproachingBallPendingInDecision();
     testAnisotropicDiagonalCutoffAndUrgentOverride();
     testGoalkeeperOutletPassVsCommLoss();
+    testSightlinePeekAndObstacleRepulsion();
+    testLostBallPostBiasAndFocusedReacquire();
+    testBlindTeammateCloseBallAndTeamAssistedShot();
+    testPartialOcclusionAndShotDropoutBridge();
     std::cout << "All goalkeeper policy unit tests PASSED." << std::endl;
     return 0;
 }
